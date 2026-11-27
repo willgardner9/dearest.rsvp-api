@@ -145,8 +145,9 @@ async fn two_first_saves_at_once_make_one_row() {
     assert_eq!(row_count(&app).await, 1);
 }
 
-/// Postgres can reject one of two equal inserts: with a unique violation on the `slug`
-/// index, or with a deadlock. This does not occur each time, so the test has many rounds.
+/// Without a lock on the tenant, Postgres can reject one of two equal inserts: with a
+/// unique violation on the `slug` index, or with a deadlock. This does not occur each time,
+/// so the test has many rounds.
 #[tokio::test]
 async fn equal_first_saves_at_once_all_succeed() {
     const ROUNDS: usize = 100;

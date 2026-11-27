@@ -58,7 +58,7 @@ pub fn default_document() -> Value {
             {
                 "id": Uuid::now_v7().to_string(),
                 "kind": "gate",
-                "slug": "gate",
+                "slug": "_gate",
                 "title": "Welcome",
                 "blocks": [],
             },
@@ -215,6 +215,8 @@ mod tests {
         let pages = document["pages"].as_array().unwrap();
         let kinds: Vec<_> = pages.iter().map(|page| &page["kind"]).collect();
         assert_eq!(kinds, ["gate", "page"]);
+        // A page slug of a couple cannot start with `_`, so the gate slug stays free.
+        assert_eq!(pages[0]["slug"], "_gate");
         assert_eq!(pages[1]["slug"], "");
         assert_ne!(pages[0]["id"], pages[1]["id"]);
     }

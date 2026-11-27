@@ -110,7 +110,12 @@ The API applies pending migrations when it starts.
 
 ## Migrations
 
-There are no tables yet. The migration list is in `migration/src/lib.rs`.
+The migration list is in `migration/src/lib.rs`. It has these migrations:
+
+| Migration | Tables |
+| --- | --- |
+| `m20261114_000001_create_auth_tables` | `users`, `tenants`, `user_tenant_memberships`, `sessions`, `email_tokens`, `invites` |
+| `m20261127_000001_create_sites_table` | `sites` |
 
 Install the SeaORM CLI one time:
 
@@ -131,6 +136,39 @@ sea-orm-cli migrate up
 ```
 
 `sea-orm-cli` reads `DATABASE_URL` from the environment.
+
+### Roll back the API
+
+The database keeps the name of each applied migration. An image that does not have the file of an applied migration cannot start. It stops with the error `Migration file of version '<name>' is missing`, and the whole API is down. This occurs if you deploy an image from before `m20261127_000001_create_sites_table` after that migration ran.
+
+Prefer to roll forward: correct the fault, and deploy a new image.
+
+Warning: `down` removes the `sites` table. All slugs and site documents are lost, and the links that guests have stop. The `sites` server can show its last copy of a page for 1 hour at most.
+
+To go back to an image from before the `sites` migration:
+
+1. Keep the new image. The old image cannot run `down`, because it does not have the migration file.
+2. Run this command in the container of the new image, which has `DATABASE_URL`:
+
+   ```bash
+   migration down -n 1
+   ```
+
+3. If the new container cannot start, run the command in a temporary container of the new image:
+
+   ```bash
+   docker run --rm --network <database network> -e DATABASE_URL='<connection string>' \
+     ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration down -n 1
+   ```
+
+   The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server.
+
+4. Deploy the old image immediately: in Dokploy, set the image tag to the old commit SHA. Do not restart the new API before this step, because it applies the migration again when it starts.
+5. Revert the change on `main`. If you do not, the next deploy applies the migration again.
+
+`-n 1` removes only the last applied migration. If a later release adds more migrations, count them and change the number.
+
+Do not only delete the row in `seaql_migrations`. The table stays, so the next deploy of the new code fails when it tries to create the table (`relation "sites" already exists`).
 
 ## Tests
 
@@ -191,7 +229,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/internal.rs`: the routes of the internal port
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
-- `src/entities/`: SeaORM entities, generated from the database
+- `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` is an exception: a person writes it by hand. If you generate the entities again, keep its `SecurityLevel` enum and its derives
 - `migration/`: migration crate and its CLI binary
 - `tests/`: integration tests
 - `.githooks/`: Git hooks for format and lint checks

@@ -2,7 +2,9 @@
 
 use axum::{Json, extract::State};
 use chrono::Utc;
-use sea_orm::{EntityTrait, Set, SqlErr, sea_query::OnConflict};
+use sea_orm::{
+    ConnectionTrait, DbErr, EntityTrait, RuntimeErr, Set, SqlErr, sea_query::OnConflict, sqlx,
+};
 use serde::Deserialize;
 use serde_json::{Value, json};
 use utoipa::ToSchema;
@@ -20,6 +22,9 @@ use crate::{
 
 const MIN_SLUG_LEN: usize = 3;
 const MAX_SLUG_LEN: usize = 63;
+const UPSERT_ATTEMPTS: usize = 5;
+/// The Postgres error code `deadlock_detected`.
+const DEADLOCK_CODE: &str = "40P01";
 
 /// Routes under `/tenants`: the site of one tenant. A member calls them.
 pub fn tenant_routes() -> OpenApiRouter<AppState> {
@@ -124,13 +129,38 @@ async fn update_site_settings(
     ApiJson(body): ApiJson<SiteSettingsBody>,
 ) -> AppResult<Json<Site>> {
     let slug = normalize_slug(&body.slug)?;
+    // Equal first saves at the same time can make the database reject one of them, with
+    // a unique violation for the slug of this tenant or with a deadlock. A new attempt
+    // finds the row and updates it. A slug of a different tenant fails on each attempt.
+    let mut attempt = 1;
+    loop {
+        match upsert_slug(&state.db, member.tenant.id, &slug).await {
+            Ok(site) => return Ok(Json(site.into())),
+            Err(err)
+                if attempt < UPSERT_ATTEMPTS
+                    && (is_unique_violation(&err) || is_deadlock(&err)) =>
+            {
+                attempt += 1;
+            }
+            Err(err) if is_unique_violation(&err) => return Err(AppError::SlugTaken),
+            Err(err) => return Err(err.into()),
+        }
+    }
+}
+
+/// Insert the site, or change only the slug of the existing site.
+async fn upsert_slug(
+    db: &impl ConnectionTrait,
+    tenant_id: Uuid,
+    slug: &str,
+) -> Result<sites::Model, DbErr> {
     let now = Utc::now().fixed_offset();
     let document = default_document();
-    // One statement, so two first saves at the same time make one row. For an existing
-    // site, only the slug changes. `updated_at` is the time of the last draft save.
-    let saved = sites::Entity::insert(sites::ActiveModel {
-        tenant_id: Set(member.tenant.id),
-        slug: Set(slug),
+    // One statement, so two first saves at the same time make one row. The update does
+    // not change `updated_at`: that is the time of the last draft save.
+    sites::Entity::insert(sites::ActiveModel {
+        tenant_id: Set(tenant_id),
+        slug: Set(slug.to_owned()),
         draft: Set(document.clone()),
         published: Set(Some(document)),
         updated_at: Set(now),
@@ -142,16 +172,25 @@ async fn update_site_settings(
             .update_column(sites::Column::Slug)
             .to_owned(),
     )
-    .exec_with_returning(&state.db)
-    .await;
-    match saved {
-        Ok(site) => Ok(Json(site.into())),
-        // The slug is the only unique column that the conflict clause does not handle.
-        Err(err) if matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_))) => {
-            Err(AppError::SlugTaken)
-        }
-        Err(err) => Err(err.into()),
-    }
+    .exec_with_returning(db)
+    .await
+}
+
+fn is_unique_violation(err: &DbErr) -> bool {
+    matches!(err.sql_err(), Some(SqlErr::UniqueConstraintViolation(_)))
+}
+
+/// Postgres stops one statement of a deadlock. `SqlErr` has no variant for this error.
+fn is_deadlock(err: &DbErr) -> bool {
+    let (DbErr::Query(RuntimeErr::SqlxError(cause)) | DbErr::Exec(RuntimeErr::SqlxError(cause))) =
+        err
+    else {
+        return false;
+    };
+    matches!(
+        cause.as_ref(),
+        sqlx::Error::Database(cause) if cause.code().as_deref() == Some(DEADLOCK_CODE)
+    )
 }
 
 #[cfg(test)]

@@ -145,6 +145,29 @@ async fn two_first_saves_at_once_make_one_row() {
     assert_eq!(row_count(&app).await, 1);
 }
 
+/// Postgres can reject one of two equal inserts: with a unique violation on the `slug`
+/// index, or with a deadlock. This does not occur each time, so the test has many rounds.
+#[tokio::test]
+async fn equal_first_saves_at_once_all_succeed() {
+    const ROUNDS: usize = 100;
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user("alex@example.com").await;
+    for round in 0..ROUNDS {
+        let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+        let slug = format!("alex-and-sam-{round}");
+        let save = || save_slug(&app, &cookie, tenant, &slug);
+        let (a, b, c, d) = tokio::join!(save(), save(), save(), save());
+        for response in [a, b, c, d] {
+            assert_eq!(
+                response.status,
+                StatusCode::OK,
+                "round {round}: {:?}",
+                response.body
+            );
+        }
+    }
+}
+
 #[tokio::test]
 async fn two_weddings_race_for_one_slug() {
     let app = TestApp::spawn().await;

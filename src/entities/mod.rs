@@ -5,6 +5,7 @@ pub mod prelude;
 pub mod email_tokens;
 pub mod invites;
 pub mod sessions;
+pub mod sites;
 pub mod tenants;
 pub mod user_tenant_memberships;
 pub mod users;

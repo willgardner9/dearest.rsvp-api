@@ -19,6 +19,7 @@ pub enum AppError {
     NotFound,
     EmailTaken,
     AlreadyMember,
+    SlugTaken,
     RateLimited,
     Internal(anyhow::Error),
 }
@@ -37,6 +38,7 @@ pub enum ErrorCode {
     NotFound,
     EmailTaken,
     AlreadyMember,
+    SlugTaken,
     RateLimited,
     Internal,
 }
@@ -62,6 +64,7 @@ impl AppError {
             Self::NotFound => (StatusCode::NOT_FOUND, ErrorCode::NotFound),
             Self::EmailTaken => (StatusCode::CONFLICT, ErrorCode::EmailTaken),
             Self::AlreadyMember => (StatusCode::CONFLICT, ErrorCode::AlreadyMember),
+            Self::SlugTaken => (StatusCode::CONFLICT, ErrorCode::SlugTaken),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal),
         }
@@ -110,6 +113,7 @@ mod tests {
             (AppError::NotFound, "not_found"),
             (AppError::EmailTaken, "email_taken"),
             (AppError::AlreadyMember, "already_member"),
+            (AppError::SlugTaken, "slug_taken"),
             (AppError::RateLimited, "rate_limited"),
             (AppError::Internal(anyhow::anyhow!("x")), "internal"),
         ];

@@ -7,7 +7,9 @@ use utoipa::{
 };
 use utoipa_axum::{router::OpenApiRouter, routes};
 
-use crate::{AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, invites, tenants};
+use crate::{
+    AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, invites, sites, tenants,
+};
 
 #[derive(OpenApi)]
 #[openapi(modifiers(&SessionCookie), components(schemas(ErrorBody)))]
@@ -33,7 +35,9 @@ pub fn router() -> OpenApiRouter<AppState> {
         .nest("/auth", auth::router())
         .nest(
             "/tenants",
-            tenants::router().merge(invites::tenant_routes()),
+            tenants::router()
+                .merge(invites::tenant_routes())
+                .merge(sites::tenant_routes()),
         )
         .nest("/invites", invites::public_router())
 }
@@ -121,6 +125,8 @@ mod tests {
             ("DELETE", "/tenants/{tenant_id}/invites/{invite_id}"),
             ("GET", "/invites/{token}"),
             ("POST", "/invites/{token}/accept"),
+            ("GET", "/tenants/{tenant_id}/site"),
+            ("PUT", "/tenants/{tenant_id}/site/settings"),
         ]
         .into_iter()
         .map(|(method, path)| (method.to_owned(), path.to_owned()))
@@ -158,6 +164,8 @@ mod tests {
             "cancelInvite",
             "getInvitePreview",
             "acceptInvite",
+            "getSite",
+            "updateSiteSettings",
         ];
         expected.sort();
         assert_eq!(ids, expected);
@@ -191,6 +199,25 @@ mod tests {
             .unwrap();
         let codes: BTreeSet<&str> = responses.keys().map(String::as_str).collect();
         assert_eq!(codes, BTreeSet::from(["200", "500", "503"]));
+    }
+
+    #[test]
+    fn site_state_site_is_required_and_nullable() {
+        let spec = serde_json::to_value(spec()).unwrap();
+        let schemas = &spec["components"]["schemas"];
+        let state = &schemas["SiteState"];
+        assert_eq!(state["required"], serde_json::json!(["site"]));
+        assert_eq!(
+            state["properties"]["site"]["oneOf"],
+            serde_json::json!([{"$ref": "#/components/schemas/Site"}, {"type": "null"}])
+        );
+        let site = &schemas["Site"];
+        let required = site["required"].as_array().unwrap();
+        assert!(required.iter().any(|name| name == "published_at"));
+        assert_eq!(
+            site["properties"]["published_at"]["type"],
+            serde_json::json!(["string", "null"])
+        );
     }
 
     #[test]

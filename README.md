@@ -54,6 +54,8 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
+| `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant. `site` is `null` before the first save. |
+| `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the slug. The first save makes the site and publishes it. |
 
 A user who is not a member of a tenant gets `404` on the routes of that tenant.
 
@@ -171,6 +173,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/email/`: `EmailSender` trait, SMTP sender, test sender, and templates
 - `src/tenants.rs`: `/tenants` routes
 - `src/invites.rs`: `/invites` routes and the invite routes of a tenant
+- `src/sites.rs`: the site routes of a tenant, the slug rules, and the default document
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
 - `src/entities/`: SeaORM entities, generated from the database

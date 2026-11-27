@@ -9,6 +9,7 @@ pub mod invites;
 pub mod json;
 pub mod openapi;
 pub mod rate_limit;
+pub mod sites;
 pub mod tenants;
 
 use std::{sync::Arc, time::Duration};

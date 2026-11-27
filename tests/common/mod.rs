@@ -36,6 +36,7 @@ pub fn test_config() -> Config {
     Config {
         database_url: "postgres://unused".to_owned(),
         bind_addr: "127.0.0.1:0".parse().unwrap(),
+        internal_bind_addr: "127.0.0.1:0".parse().unwrap(),
         db_max_connections: 5,
         cors_allowed_origins: vec![HeaderValue::from_static(APP_ORIGIN)],
         app_base_url: APP_ORIGIN.to_owned(),
@@ -77,6 +78,30 @@ impl TestResponse {
     }
 }
 
+/// Send one request to a router and read the whole response.
+async fn send(router: &Router, request: Request<Body>) -> TestResponse {
+    let response = router.clone().oneshot(request).await.unwrap();
+    let status = response.status();
+    let set_cookies: Vec<String> = response
+        .headers()
+        .get_all(header::SET_COOKIE)
+        .iter()
+        .map(|value| value.to_str().unwrap().to_owned())
+        .collect();
+    let bytes = response.into_body().collect().await.unwrap().to_bytes();
+    let body = if bytes.is_empty() {
+        Value::Null
+    } else {
+        serde_json::from_slice(&bytes).unwrap_or(Value::Null)
+    };
+    TestResponse {
+        status,
+        body,
+        set_cookie: set_cookies.first().cloned(),
+        set_cookies,
+    }
+}
+
 /// The application on a new Postgres schema, with all migrations applied.
 ///
 /// Each test has its own schema in one shared database. The pool of the test sets the
@@ -88,6 +113,8 @@ impl TestResponse {
 /// `DROP DATABASE ... WITH (FORCE)` crashed Postgres on a busy machine.
 pub struct TestApp {
     pub router: Router,
+    /// The router of the internal port.
+    pub internal: Router,
     pub db: DatabaseConnection,
     pub email: Arc<RecordingEmailSender>,
     pub state: AppState,
@@ -160,6 +187,7 @@ impl TestApp {
         );
         TestApp {
             router: dearest::app(state.clone()),
+            internal: dearest::internal::app(state.clone()),
             db,
             email,
             state,
@@ -206,26 +234,13 @@ impl TestApp {
         }
         .unwrap();
 
-        let response = self.router.clone().oneshot(request).await.unwrap();
-        let status = response.status();
-        let set_cookies: Vec<String> = response
-            .headers()
-            .get_all(header::SET_COOKIE)
-            .iter()
-            .map(|value| value.to_str().unwrap().to_owned())
-            .collect();
-        let bytes = response.into_body().collect().await.unwrap().to_bytes();
-        let body = if bytes.is_empty() {
-            Value::Null
-        } else {
-            serde_json::from_slice(&bytes).unwrap_or(Value::Null)
-        };
-        TestResponse {
-            status,
-            body,
-            set_cookie: set_cookies.first().cloned(),
-            set_cookies,
-        }
+        send(&self.router, request).await
+    }
+
+    /// A `GET` request to the internal port. It has no cookie and no origin.
+    pub async fn internal_get(&self, path: &str) -> TestResponse {
+        let request = Request::get(path).body(Body::empty()).unwrap();
+        send(&self.internal, request).await
     }
 
     /// Wait until every background task has finished, for example an email send.

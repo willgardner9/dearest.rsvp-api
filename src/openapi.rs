@@ -134,6 +134,16 @@ mod tests {
         assert_eq!(found, expected);
     }
 
+    /// The routes of the internal port are private. The public document does not show them.
+    #[test]
+    fn spec_has_no_internal_path() {
+        let paths = spec().paths.paths;
+        assert!(!paths.is_empty());
+        for path in paths.keys() {
+            assert!(!path.starts_with("/internal"), "{path}");
+        }
+    }
+
     #[test]
     fn operation_ids_are_unique_and_named() {
         let mut ids = Vec::new();

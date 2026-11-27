@@ -19,7 +19,7 @@ docker compose up --build
 The API listens on port 3000. To use a different host port, set `API_PORT`:
 
 ```bash
-API_PORT=3001 docker compose up --build
+API_PORT=3002 docker compose up --build
 ```
 
 Check that the API runs:
@@ -61,6 +61,18 @@ A user who is not a member of a tenant gets `404` on the routes of that tenant.
 
 The API runs behind a proxy. It reads the client IP for the rate limits from the last entry of `X-Forwarded-For`. Do not open the API port to the internet.
 
+## Internal port
+
+The API also listens on a second port, 3001. The `sites` server reads a published site on this port, over the private network.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, and the tenant name. `404` for an unknown slug and for a site that is not published. |
+
+This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its response holds the site password and the gated pages.
+
+Docker Compose publishes the port only on `127.0.0.1`. To use a different host port, set `INTERNAL_PORT`.
+
 ## Environment variables
 
 The API reads these in `src/config.rs`. It also loads a `.env` file if one exists. See `.env.example`.
@@ -69,6 +81,7 @@ The API reads these in `src/config.rs`. It also loads a `.env` file if one exist
 | --- | --- | --- |
 | `DATABASE_URL` | none (required) | Postgres connection string |
 | `BIND_ADDR` | `0.0.0.0:3000` | Address the API binds to |
+| `INTERNAL_BIND_ADDR` | `0.0.0.0:3001` | Address of the internal port. Only the private network must reach it |
 | `DB_MAX_CONNECTIONS` | `10` | Maximum size of the database connection pool |
 | `CORS_ALLOWED_ORIGINS` | `https://app.dearest.rsvp` | Browser origins that may call the API. Separate origins with a comma |
 | `APP_BASE_URL` | `https://app.dearest.rsvp` | Base URL for links in email |
@@ -81,6 +94,7 @@ The API reads these in `src/config.rs`. It also loads a `.env` file if one exist
 | `COOKIE_SECURE` | `true` | Set the `Secure` attribute on the session cookie |
 | `RUST_LOG` | `info,tower_http=debug` | Log filter |
 | `API_PORT` | `3000` | Host port that Docker Compose publishes |
+| `INTERNAL_PORT` | `3001` | Host port on `127.0.0.1` that Docker Compose publishes for the internal port |
 
 ## Run the API on the host
 
@@ -174,6 +188,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/tenants.rs`: `/tenants` routes
 - `src/invites.rs`: `/invites` routes and the invite routes of a tenant
 - `src/sites.rs`: the site routes of a tenant, the slug rules, and the default document
+- `src/internal.rs`: the routes of the internal port
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
 - `src/entities/`: SeaORM entities, generated from the database

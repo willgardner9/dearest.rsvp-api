@@ -5,6 +5,7 @@ pub mod dto;
 pub mod email;
 pub mod entities;
 pub mod error;
+pub mod internal;
 pub mod invites;
 pub mod json;
 pub mod openapi;
@@ -77,18 +78,19 @@ pub fn app(state: AppState) -> Router {
             auth::origin::check_origin,
         ))
         .with_state(state)
-        // Log the route template, not the URI: a path can hold a secret invite token.
-        .layer(
-            TraceLayer::new_for_http().make_span_with(|request: &Request<_>| {
-                let path = request
-                    .extensions()
-                    .get::<MatchedPath>()
-                    .map_or("<unmatched>", MatchedPath::as_str);
-                tracing::debug_span!("request", method = %request.method(), path)
-            }),
-        )
+        .layer(TraceLayer::new_for_http().make_span_with(request_span))
         // CORS is the outer layer, so it answers a preflight request first.
         .layer(cors)
+}
+
+/// The span of a request in the log. It holds the route template, not the URI: a path
+/// can hold a secret invite token. The public router and the internal router use it.
+fn request_span(request: &Request) -> tracing::Span {
+    let path = request
+        .extensions()
+        .get::<MatchedPath>()
+        .map_or("<unmatched>", MatchedPath::as_str);
+    tracing::debug_span!("request", method = %request.method(), path)
 }
 
 #[utoipa::path(get, path = "/health", operation_id = "getHealth", tag = "health", responses(

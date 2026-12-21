@@ -139,34 +139,40 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database keeps the name of each applied migration. An image that does not have the file of an applied migration cannot start. It stops with the error `Migration file of version '<name>' is missing`, and the whole API is down. This occurs if you deploy an image from before `m20261127_000001_create_sites_table` after that migration ran.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261127_000001_create_sites_table` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261127_000001_create_sites_table' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` removes the `sites` table. All slugs and site documents are lost, and the links that guests have stop. The `sites` server can show its last copy of a page for 1 hour at most.
+Warning: `down` removes the `sites` table. You lose all slugs and site documents, and the links that guests have stop. `sites` can show its last copy of a page for 1 hour at most.
 
-To go back to an image from before the `sites` migration:
+Warning: `migration down -n 1` removes the last migration that ran. If `m20261127_000001_create_sites_table` did not run, the last migration is `m20261114_000001_create_auth_tables`. Its `down` drops `invites`, `email_tokens`, `sessions`, `user_tenant_memberships`, `tenants` and `users`. This occurs if the new container failed before it ran the migration. Always do step 3 before step 4.
 
-1. Keep the new image. The old image cannot run `down`, because it does not have the migration file.
-2. Run this command in the container of the new image, which has `DATABASE_URL`:
+To go back to the previous API image:
 
-   ```bash
-   migration down -n 1
-   ```
-
-3. If the new container cannot start, run the command in a temporary container of the new image:
+1. Keep the new image. The old image cannot run `down` or `status`, because it does not have the migration file.
+2. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migration again after `down`.
+3. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
 
    ```bash
    docker run --rm --network <database network> -e DATABASE_URL='<connection string>' \
-     ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration down -n 1
+     ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
    ```
 
-   The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server.
+   The output shows the status of each migration. This is the output when the `sites` migration ran:
 
-4. Deploy the old image immediately: in Dokploy, set the image tag to the old commit SHA. Do not restart the new API before this step, because it applies the migration again when it starts.
-5. Revert the change on `main`. If you do not, the next deploy applies the migration again.
+   ```text
+   Migration 'm20261114_000001_create_auth_tables'... Applied
+   Migration 'm20261127_000001_create_sites_table'... Applied
+   ```
 
-`-n 1` removes only the last applied migration. If a later release adds more migrations, count them and change the number.
+4. Read the status of `m20261127_000001_create_sites_table`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261127_000001_create_sites_table'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The `sites` table does not exist. Go to step 5.
+5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
+6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
+7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+
+`-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
 Do not only delete the row in `seaql_migrations`. The table stays, so the next deploy of the new code fails when it tries to create the table (`relation "sites" already exists`).
 

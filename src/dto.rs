@@ -5,6 +5,8 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
+use crate::entities::sites::SecurityLevel;
+
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
 pub struct Me {
@@ -67,6 +69,24 @@ pub struct InvitePreview {
 #[derive(Serialize, ToSchema)]
 pub struct AcceptedInvite {
     pub tenant_id: Uuid,
+}
+
+/// The settings and the dates of a site. It does not hold the documents.
+#[derive(Serialize, ToSchema)]
+pub struct Site {
+    pub slug: String,
+    pub security_level: SecurityLevel,
+    /// The time of the last save of the draft.
+    pub updated_at: DateTime<FixedOffset>,
+    #[schema(required = true)]
+    pub published_at: Option<DateTime<FixedOffset>>,
+}
+
+/// The site of a tenant. `site` is null before the first save.
+#[derive(Serialize, ToSchema)]
+pub struct SiteState {
+    #[schema(required = true)]
+    pub site: Option<Site>,
 }
 
 #[derive(Serialize, ToSchema)]

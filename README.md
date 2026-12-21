@@ -19,7 +19,7 @@ docker compose up --build
 The API listens on port 3000. To use a different host port, set `API_PORT`:
 
 ```bash
-API_PORT=3001 docker compose up --build
+API_PORT=3002 docker compose up --build
 ```
 
 Check that the API runs:
@@ -54,10 +54,24 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
+| `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant. `site` is `null` before the first save. |
+| `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the slug. The first save makes the site and publishes it. |
 
 A user who is not a member of a tenant gets `404` on the routes of that tenant.
 
 The API runs behind a proxy. It reads the client IP for the rate limits from the last entry of `X-Forwarded-For`. Do not open the API port to the internet.
+
+## Internal port
+
+The API also listens on a second port, 3001. The `sites` server reads a published site on this port, over the private network.
+
+| Method and path | Purpose |
+| --- | --- |
+| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, and the tenant name. `404` for an unknown slug and for a site that is not published. |
+
+This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its response holds the site password and the gated pages.
+
+Docker Compose publishes the port only on `127.0.0.1`. To use a different host port, set `INTERNAL_PORT`.
 
 ## Environment variables
 
@@ -67,6 +81,7 @@ The API reads these in `src/config.rs`. It also loads a `.env` file if one exist
 | --- | --- | --- |
 | `DATABASE_URL` | none (required) | Postgres connection string |
 | `BIND_ADDR` | `0.0.0.0:3000` | Address the API binds to |
+| `INTERNAL_BIND_ADDR` | `0.0.0.0:3001` | Address of the internal port. Only the private network must reach it |
 | `DB_MAX_CONNECTIONS` | `10` | Maximum size of the database connection pool |
 | `CORS_ALLOWED_ORIGINS` | `https://app.dearest.rsvp` | Browser origins that may call the API. Separate origins with a comma |
 | `APP_BASE_URL` | `https://app.dearest.rsvp` | Base URL for links in email |
@@ -79,6 +94,7 @@ The API reads these in `src/config.rs`. It also loads a `.env` file if one exist
 | `COOKIE_SECURE` | `true` | Set the `Secure` attribute on the session cookie |
 | `RUST_LOG` | `info,tower_http=debug` | Log filter |
 | `API_PORT` | `3000` | Host port that Docker Compose publishes |
+| `INTERNAL_PORT` | `3001` | Host port on `127.0.0.1` that Docker Compose publishes for the internal port |
 
 ## Run the API on the host
 
@@ -94,7 +110,12 @@ The API applies pending migrations when it starts.
 
 ## Migrations
 
-There are no tables yet. The migration list is in `migration/src/lib.rs`.
+The migration list is in `migration/src/lib.rs`. It has these migrations:
+
+| Migration | Tables |
+| --- | --- |
+| `m20261114_000001_create_auth_tables` | `users`, `tenants`, `user_tenant_memberships`, `sessions`, `email_tokens`, `invites` |
+| `m20261127_000001_create_sites_table` | `sites` |
 
 Install the SeaORM CLI one time:
 
@@ -115,6 +136,45 @@ sea-orm-cli migrate up
 ```
 
 `sea-orm-cli` reads `DATABASE_URL` from the environment.
+
+### Roll back the API
+
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261127_000001_create_sites_table` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261127_000001_create_sites_table' is missing`. The whole API is then down.
+
+Prefer to roll forward: correct the fault, and deploy a new image.
+
+Warning: `down` removes the `sites` table. You lose all slugs and site documents, and the links that guests have stop. `sites` can show its last copy of a page for 1 hour at most.
+
+Warning: `migration down -n 1` removes the last migration that ran. If `m20261127_000001_create_sites_table` did not run, the last migration is `m20261114_000001_create_auth_tables`. Its `down` drops `invites`, `email_tokens`, `sessions`, `user_tenant_memberships`, `tenants` and `users`. This occurs if the new container failed before it ran the migration. Always do step 3 before step 4.
+
+To go back to the previous API image:
+
+1. Keep the new image. The old image cannot run `down` or `status`, because it does not have the migration file.
+2. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migration again after `down`.
+3. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
+
+   ```bash
+   docker run --rm --network <database network> -e DATABASE_URL='<connection string>' \
+     ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
+   ```
+
+   The output shows the status of each migration. This is the output when the `sites` migration ran:
+
+   ```text
+   Migration 'm20261114_000001_create_auth_tables'... Applied
+   Migration 'm20261127_000001_create_sites_table'... Applied
+   ```
+
+4. Read the status of `m20261127_000001_create_sites_table`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261127_000001_create_sites_table'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The `sites` table does not exist. Go to step 5.
+5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
+6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
+7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+
+`-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
+
+Do not only delete the row in `seaql_migrations`. The table stays, so the next deploy of the new code fails when it tries to create the table (`relation "sites" already exists`).
 
 ## Tests
 
@@ -171,9 +231,11 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/email/`: `EmailSender` trait, SMTP sender, test sender, and templates
 - `src/tenants.rs`: `/tenants` routes
 - `src/invites.rs`: `/invites` routes and the invite routes of a tenant
+- `src/sites.rs`: the site routes of a tenant, the slug rules, and the default document
+- `src/internal.rs`: the routes of the internal port
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
-- `src/entities/`: SeaORM entities, generated from the database
+- `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` is an exception: a person writes it by hand. If you generate the entities again, keep its `SecurityLevel` enum and its derives
 - `migration/`: migration crate and its CLI binary
 - `tests/`: integration tests
 - `.githooks/`: Git hooks for format and lint checks

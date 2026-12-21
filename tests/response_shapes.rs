@@ -181,6 +181,66 @@ async fn list_members_body() {
     );
 }
 
+async fn save_slug(app: &TestApp, cookie: &str, tenant: Uuid) -> TestResponse {
+    app.request(
+        Method::PUT,
+        &format!("/tenants/{tenant}/site/settings"),
+        Some(json!({ "slug": "alex-and-sam" })),
+        Some(cookie),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn get_site_body() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user(OWNER).await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    save_slug(&app, &cookie, tenant).await;
+    let mut response = app
+        .request(
+            Method::GET,
+            &format!("/tenants/{tenant}/site"),
+            None,
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    redact_date(&mut response.body, "/site/updated_at");
+    redact_date(&mut response.body, "/site/published_at");
+    assert_eq!(
+        response.body,
+        json!({
+            "site": {
+                "slug": "alex-and-sam",
+                "security_level": "open",
+                "updated_at": "<date>",
+                "published_at": "<date>",
+            }
+        })
+    );
+}
+
+#[tokio::test]
+async fn update_site_settings_body() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user(OWNER).await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    let mut response = save_slug(&app, &cookie, tenant).await;
+    assert_eq!(response.status, StatusCode::OK);
+    redact_date(&mut response.body, "/updated_at");
+    redact_date(&mut response.body, "/published_at");
+    assert_eq!(
+        response.body,
+        json!({
+            "slug": "alex-and-sam",
+            "security_level": "open",
+            "updated_at": "<date>",
+            "published_at": "<date>",
+        })
+    );
+}
+
 #[tokio::test]
 async fn create_invite_body() {
     let app = TestApp::spawn().await;

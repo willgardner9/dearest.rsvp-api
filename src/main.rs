@@ -27,19 +27,25 @@ async fn main() -> anyhow::Result<()> {
 
     let email = Arc::new(SmtpEmailSender::new(&config.smtp, &config.email_from)?);
     let bind_addr = config.bind_addr;
+    let internal_bind_addr = config.internal_bind_addr;
     let state = AppState::new(db, config, email);
 
     let cancel = CancellationToken::new();
     let cleanup = spawn_cleanup(state.clone(), cancel.clone());
 
+    // Bind the two ports before a server starts, so a port that is in use stops the start.
     let listener = TcpListener::bind(bind_addr).await?;
+    let internal_listener = TcpListener::bind(internal_bind_addr).await?;
     tracing::info!("listening on {bind_addr}");
-    axum::serve(
+    tracing::info!("internal port listening on {internal_bind_addr}");
+    let public = axum::serve(
         listener,
         dearest::app(state.clone()).into_make_service_with_connect_info::<SocketAddr>(),
     )
-    .with_graceful_shutdown(shutdown_signal(cancel.clone()))
-    .await?;
+    .with_graceful_shutdown(shutdown_signal(cancel.clone()));
+    let internal = axum::serve(internal_listener, dearest::internal::app(state.clone()))
+        .with_graceful_shutdown(cancel.clone().cancelled_owned());
+    tokio::try_join!(public.into_future(), internal.into_future())?;
 
     // Stop the cleanup task, then let email sends that are in progress finish before the process ends.
     cancel.cancel();

@@ -4,6 +4,7 @@ use anyhow::{Context, Result};
 use axum::http::HeaderValue;
 
 const DEFAULT_BIND_ADDR: &str = "0.0.0.0:3000";
+const DEFAULT_INTERNAL_BIND_ADDR: &str = "0.0.0.0:3001";
 const DEFAULT_DB_MAX_CONNECTIONS: u32 = 10;
 const DEFAULT_CORS_ALLOWED_ORIGINS: &str = "https://app.dearest.rsvp";
 const DEFAULT_APP_BASE_URL: &str = "https://app.dearest.rsvp";
@@ -43,6 +44,8 @@ fn parse_bool(key: &str, value: &str) -> Result<bool> {
 pub struct Config {
     pub database_url: String,
     pub bind_addr: SocketAddr,
+    /// Address of the internal port. Only the private network must reach it.
+    pub internal_bind_addr: SocketAddr,
     pub db_max_connections: u32,
     /// Browser origins that may call the API. Each origin has a scheme and a host.
     pub cors_allowed_origins: Vec<HeaderValue>,
@@ -68,6 +71,10 @@ impl Config {
             .unwrap_or_else(|| DEFAULT_BIND_ADDR.to_owned())
             .parse()
             .context("BIND_ADDR is not a valid socket address")?;
+        let internal_bind_addr = lookup("INTERNAL_BIND_ADDR")
+            .unwrap_or_else(|| DEFAULT_INTERNAL_BIND_ADDR.to_owned())
+            .parse()
+            .context("INTERNAL_BIND_ADDR is not a valid socket address")?;
         let db_max_connections = match lookup("DB_MAX_CONNECTIONS") {
             Some(value) => value
                 .parse()
@@ -113,6 +120,7 @@ impl Config {
         Ok(Self {
             database_url,
             bind_addr,
+            internal_bind_addr,
             db_max_connections,
             cors_allowed_origins,
             app_base_url,
@@ -226,6 +234,37 @@ mod tests {
             ("DATABASE_URL", "postgres://x"),
             ("SMTP_HOST", "smtp.test"),
             ("BIND_ADDR", "not-an-address"),
+        ]));
+        assert!(result.is_err());
+    }
+
+    #[test]
+    fn uses_default_internal_bind_addr() {
+        let config = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("SMTP_HOST", "smtp.test"),
+        ]))
+        .unwrap();
+        assert_eq!(config.internal_bind_addr, "0.0.0.0:3001".parse().unwrap());
+    }
+
+    #[test]
+    fn reads_internal_bind_addr() {
+        let config = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("SMTP_HOST", "smtp.test"),
+            ("INTERNAL_BIND_ADDR", "127.0.0.1:9001"),
+        ]))
+        .unwrap();
+        assert_eq!(config.internal_bind_addr, "127.0.0.1:9001".parse().unwrap());
+    }
+
+    #[test]
+    fn rejects_invalid_internal_bind_addr() {
+        let result = Config::from_lookup(lookup(&[
+            ("DATABASE_URL", "postgres://x"),
+            ("SMTP_HOST", "smtp.test"),
+            ("INTERNAL_BIND_ADDR", "not-an-address"),
         ]));
         assert!(result.is_err());
     }

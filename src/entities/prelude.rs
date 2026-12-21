@@ -3,6 +3,7 @@
 pub use super::email_tokens::Entity as EmailTokens;
 pub use super::invites::Entity as Invites;
 pub use super::sessions::Entity as Sessions;
+pub use super::sites::Entity as Sites;
 pub use super::tenants::Entity as Tenants;
 pub use super::user_tenant_memberships::Entity as UserTenantMemberships;
 pub use super::users::Entity as Users;

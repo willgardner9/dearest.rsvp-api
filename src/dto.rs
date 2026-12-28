@@ -71,11 +71,23 @@ pub struct AcceptedInvite {
     pub tenant_id: Uuid,
 }
 
-/// The settings and the dates of a site. It does not hold the documents.
+/// The settings, the dates and the draft of a site.
 #[derive(Serialize, ToSchema)]
 pub struct Site {
     pub slug: String,
     pub security_level: SecurityLevel,
+    /// The time of the last save of the draft.
+    pub updated_at: DateTime<FixedOffset>,
+    #[schema(required = true)]
+    pub published_at: Option<DateTime<FixedOffset>>,
+    /// The document that the members edit.
+    #[schema(value_type = Object)]
+    pub draft: serde_json::Value,
+}
+
+/// The dates of a site after a draft save or a publish.
+#[derive(Serialize, ToSchema)]
+pub struct SiteVersions {
     /// The time of the last save of the draft.
     pub updated_at: DateTime<FixedOffset>,
     #[schema(required = true)]

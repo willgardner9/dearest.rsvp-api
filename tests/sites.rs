@@ -1,11 +1,11 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use chrono::DateTime;
+use chrono::{DateTime, FixedOffset};
 use common::{TestApp, TestResponse};
 use dearest::entities::sites::{self, SecurityLevel};
 use sea_orm::{EntityTrait, PaginatorTrait};
-use serde_json::json;
+use serde_json::{Value, json};
 use uuid::Uuid;
 
 async fn get_site(app: &TestApp, cookie: &str, tenant: Uuid) -> TestResponse {
@@ -26,6 +26,51 @@ async fn save_slug(app: &TestApp, cookie: &str, tenant: Uuid, slug: &str) -> Tes
         Some(cookie),
     )
     .await
+}
+
+/// A well-formed version for requests that fail before the version check.
+const NO_VERSION: &str = "2027-01-01T00:00:00Z";
+
+async fn save_draft(
+    app: &TestApp,
+    cookie: &str,
+    tenant: Uuid,
+    draft: &Value,
+    updated_at: &Value,
+) -> TestResponse {
+    app.request(
+        Method::PUT,
+        &format!("/tenants/{tenant}/site/draft"),
+        Some(json!({ "draft": draft, "updated_at": updated_at })),
+        Some(cookie),
+    )
+    .await
+}
+
+async fn publish(app: &TestApp, cookie: &str, tenant: Uuid, updated_at: &Value) -> TestResponse {
+    app.request(
+        Method::POST,
+        &format!("/tenants/{tenant}/site/publish"),
+        Some(json!({ "updated_at": updated_at })),
+        Some(cookie),
+    )
+    .await
+}
+
+/// A wedding with a site, and the site as the API returns it.
+async fn saved_site(app: &TestApp) -> (String, Uuid, Value) {
+    let (cookie, tenant) = wedding(app, "alex@example.com").await;
+    let response = save_slug(app, &cookie, tenant, "alex-and-sam").await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    (cookie, tenant, response.body)
+}
+
+fn document(title: &str) -> Value {
+    json!({ "schemaVersion": 1, "title": title })
+}
+
+fn date(value: &Value) -> DateTime<FixedOffset> {
+    DateTime::parse_from_rfc3339(value.as_str().expect("a date")).expect("date is RFC 3339")
 }
 
 async fn row(app: &TestApp, tenant: Uuid) -> Option<sites::Model> {
@@ -202,6 +247,8 @@ async fn non_member_gets_404_on_site_routes() {
     for response in [
         get_site(&app, &other, tenant).await,
         save_slug(&app, &other, tenant, "eve-and-kim").await,
+        save_draft(&app, &other, tenant, &document("a"), &json!(NO_VERSION)).await,
+        publish(&app, &other, tenant, &json!(NO_VERSION)).await,
     ] {
         assert_eq!(response.status, StatusCode::NOT_FOUND);
         assert_eq!(response.body, json!({ "error": "not_found" }));
@@ -225,8 +272,186 @@ async fn unverified_user_gets_403_on_site_routes() {
     for response in [
         get_site(&app, &cookie, tenant).await,
         save_slug(&app, &cookie, tenant, "alex-and-sam").await,
+        save_draft(&app, &cookie, tenant, &document("a"), &json!(NO_VERSION)).await,
+        publish(&app, &cookie, tenant, &json!(NO_VERSION)).await,
     ] {
         assert_eq!(response.status, StatusCode::FORBIDDEN);
         assert_eq!(response.body, json!({ "error": "email_not_verified" }));
     }
+}
+
+#[tokio::test]
+async fn draft_save_changes_only_the_draft() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let response = save_draft(&app, &cookie, tenant, &document("new"), &site["updated_at"]).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let after = row(&app, tenant).await.expect("a row");
+    assert_eq!(after.draft, document("new"));
+    assert!(after.updated_at > before.updated_at);
+    assert_eq!(date(&response.body["updated_at"]), after.updated_at);
+    assert_eq!(response.body["published_at"], site["published_at"]);
+    assert_eq!(after.published, before.published);
+    assert_eq!(after.published_at, before.published_at);
+    let read = get_site(&app, &cookie, tenant).await;
+    assert_eq!(read.body["site"]["draft"], document("new"));
+    assert_eq!(read.body["site"]["updated_at"], response.body["updated_at"]);
+}
+
+#[tokio::test]
+async fn returned_version_works_for_the_next_save() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let first = save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    assert_eq!(first.status, StatusCode::OK, "{:?}", first.body);
+    let second = save_draft(
+        &app,
+        &cookie,
+        tenant,
+        &document("b"),
+        &first.body["updated_at"],
+    )
+    .await;
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.body);
+}
+
+#[tokio::test]
+async fn old_version_gives_409() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let response = save_draft(&app, &cookie, tenant, &document("b"), &site["updated_at"]).await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(response.body, json!({ "error": "draft_conflict" }));
+    assert_eq!(row(&app, tenant).await, Some(before));
+}
+
+#[tokio::test]
+async fn same_draft_with_an_old_version_is_ok() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let first = save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let second = save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+
+    assert_eq!(second.status, StatusCode::OK, "{:?}", second.body);
+    assert_eq!(second.body, first.body);
+    assert_eq!(row(&app, tenant).await, Some(before));
+}
+
+#[tokio::test]
+async fn two_draft_saves_race() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let (first, second) = (document("a"), document("b"));
+    let (a, b) = tokio::join!(
+        save_draft(&app, &cookie, tenant, &first, &site["updated_at"]),
+        save_draft(&app, &cookie, tenant, &second, &site["updated_at"]),
+    );
+    let mut statuses = [a.status, b.status];
+    statuses.sort();
+    assert_eq!(statuses, [StatusCode::OK, StatusCode::CONFLICT]);
+}
+
+#[tokio::test]
+async fn publish_copies_the_draft() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let saved = save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let response = publish(&app, &cookie, tenant, &saved.body["updated_at"]).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let after = row(&app, tenant).await.expect("a row");
+    assert_eq!(after.published.as_ref(), Some(&after.draft));
+    assert_eq!(after.draft, document("a"));
+    assert!(after.published_at > before.published_at);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(response.body["updated_at"], saved.body["updated_at"]);
+    assert_eq!(
+        Some(date(&response.body["published_at"])),
+        after.published_at
+    );
+}
+
+#[tokio::test]
+async fn publish_with_an_old_version_gives_409() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let response = publish(&app, &cookie, tenant, &site["updated_at"]).await;
+
+    assert_eq!(response.status, StatusCode::CONFLICT);
+    assert_eq!(response.body, json!({ "error": "draft_conflict" }));
+    assert_eq!(row(&app, tenant).await, Some(before));
+}
+
+#[tokio::test]
+async fn slug_change_keeps_the_version() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    save_slug(&app, &cookie, tenant, "sam-and-alex").await;
+    let response = save_draft(&app, &cookie, tenant, &document("a"), &site["updated_at"]).await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+}
+
+#[tokio::test]
+async fn bad_document_is_rejected() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, site) = saved_site(&app).await;
+    let before = row(&app, tenant).await.expect("a row");
+    let overhead = serde_json::to_vec(&document("")).unwrap().len();
+
+    for (draft, status, error) in [
+        (
+            json!({ "schemaVersion": 2 }),
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+        ),
+        (
+            document("a\u{0}b"),
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+        ),
+        (
+            document(&"a".repeat(524_289 - overhead)),
+            StatusCode::PAYLOAD_TOO_LARGE,
+            "document_too_large",
+        ),
+        // The body is larger than the limit of the framework.
+        (
+            document(&"a".repeat(2 * 1024 * 1024)),
+            StatusCode::BAD_REQUEST,
+            "invalid_input",
+        ),
+    ] {
+        let response = save_draft(&app, &cookie, tenant, &draft, &site["updated_at"]).await;
+        assert_eq!(response.status, status);
+        assert_eq!(response.body, json!({ "error": error }));
+    }
+    assert_eq!(row(&app, tenant).await, Some(before));
+}
+
+#[tokio::test]
+async fn draft_and_publish_without_a_site() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    for response in [
+        save_draft(&app, &cookie, tenant, &document("a"), &json!(NO_VERSION)).await,
+        publish(&app, &cookie, tenant, &json!(NO_VERSION)).await,
+    ] {
+        assert_eq!(response.status, StatusCode::NOT_FOUND);
+        assert_eq!(response.body, json!({ "error": "not_found" }));
+    }
+    assert_eq!(row_count(&app).await, 0);
 }

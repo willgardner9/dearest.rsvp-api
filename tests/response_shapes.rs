@@ -191,6 +191,18 @@ async fn save_slug(app: &TestApp, cookie: &str, tenant: Uuid) -> TestResponse {
     .await
 }
 
+/// The draft of a new site, with redacted page IDs.
+fn default_draft() -> Value {
+    json!({
+        "schemaVersion": 1,
+        "theme": { "preset": "classic", "overrides": {} },
+        "pages": [
+            { "id": "<id>", "kind": "gate", "slug": "_gate", "title": "Welcome", "blocks": [] },
+            { "id": "<id>", "kind": "page", "slug": "", "title": "Home", "blocks": [] },
+        ],
+    })
+}
+
 #[tokio::test]
 async fn get_site_body() {
     let app = TestApp::spawn().await;
@@ -208,6 +220,8 @@ async fn get_site_body() {
     assert_eq!(response.status, StatusCode::OK);
     redact_date(&mut response.body, "/site/updated_at");
     redact_date(&mut response.body, "/site/published_at");
+    redact_id(&mut response.body, "/site/draft/pages/0/id");
+    redact_id(&mut response.body, "/site/draft/pages/1/id");
     assert_eq!(
         response.body,
         json!({
@@ -216,6 +230,7 @@ async fn get_site_body() {
                 "security_level": "open",
                 "updated_at": "<date>",
                 "published_at": "<date>",
+                "draft": default_draft(),
             }
         })
     );
@@ -230,6 +245,8 @@ async fn update_site_settings_body() {
     assert_eq!(response.status, StatusCode::OK);
     redact_date(&mut response.body, "/updated_at");
     redact_date(&mut response.body, "/published_at");
+    redact_id(&mut response.body, "/draft/pages/0/id");
+    redact_id(&mut response.body, "/draft/pages/1/id");
     assert_eq!(
         response.body,
         json!({
@@ -237,7 +254,54 @@ async fn update_site_settings_body() {
             "security_level": "open",
             "updated_at": "<date>",
             "published_at": "<date>",
+            "draft": default_draft(),
         })
+    );
+}
+
+#[tokio::test]
+async fn save_site_draft_body() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user(OWNER).await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    let site = save_slug(&app, &cookie, tenant).await;
+    let mut response = app
+        .request(
+            Method::PUT,
+            &format!("/tenants/{tenant}/site/draft"),
+            Some(json!({ "draft": { "schemaVersion": 1 }, "updated_at": site.body["updated_at"] })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    redact_date(&mut response.body, "/updated_at");
+    redact_date(&mut response.body, "/published_at");
+    assert_eq!(
+        response.body,
+        json!({ "updated_at": "<date>", "published_at": "<date>" })
+    );
+}
+
+#[tokio::test]
+async fn publish_site_body() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user(OWNER).await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    let site = save_slug(&app, &cookie, tenant).await;
+    let mut response = app
+        .request(
+            Method::POST,
+            &format!("/tenants/{tenant}/site/publish"),
+            Some(json!({ "updated_at": site.body["updated_at"] })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK);
+    redact_date(&mut response.body, "/updated_at");
+    redact_date(&mut response.body, "/published_at");
+    assert_eq!(
+        response.body,
+        json!({ "updated_at": "<date>", "published_at": "<date>" })
     );
 }
 

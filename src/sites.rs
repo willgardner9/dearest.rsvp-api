@@ -1,9 +1,10 @@
 //! The site of a tenant: the slug and the documents that guests see.
 
 use axum::{Json, extract::State};
-use chrono::Utc;
+use chrono::{DateTime, FixedOffset, SubsecRound, TimeDelta, Utc};
 use sea_orm::{
-    EntityTrait, QuerySelect, Set, SqlErr, TransactionTrait,
+    ActiveModelTrait, DatabaseTransaction, EntityTrait, IntoActiveModel, QuerySelect, Set, SqlErr,
+    TransactionTrait,
     sea_query::{LockType, OnConflict},
 };
 use serde::Deserialize;
@@ -15,7 +16,7 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::extract::TenantMember,
-    dto::{Site, SiteState},
+    dto::{Site, SiteState, SiteVersions},
     entities::{sites, tenants},
     error::{AppError, AppResult, ErrorBody},
     json::ApiJson,
@@ -23,12 +24,16 @@ use crate::{
 
 const MIN_SLUG_LEN: usize = 3;
 const MAX_SLUG_LEN: usize = 63;
+/// The maximum size of a document, as compact JSON text.
+pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
 
 /// Routes under `/tenants`: the site of one tenant. A member calls them.
 pub fn tenant_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(get_site))
         .routes(routes!(update_site_settings))
+        .routes(routes!(save_site_draft))
+        .routes(routes!(publish_site))
 }
 
 /// Trim and lowercase a slug. It has 3 to 63 characters: `a` to `z`, `0` to `9`, and `-`.
@@ -73,6 +78,61 @@ pub fn default_document() -> Value {
     })
 }
 
+/// The API checks only the version and the size of a document. The web packages own
+/// the rest of the format, so a new block type needs no API change.
+fn check_document(document: &Value) -> AppResult<()> {
+    if document.get("schemaVersion").and_then(Value::as_u64) != Some(1) {
+        return Err(AppError::InvalidInput);
+    }
+    let bytes = serde_json::to_vec(document).map_err(anyhow::Error::from)?;
+    if bytes.len() > MAX_DOCUMENT_BYTES {
+        return Err(AppError::DocumentTooLarge);
+    }
+    // Postgres cannot store this character in JSONB.
+    if has_nul(document) {
+        return Err(AppError::InvalidInput);
+    }
+    Ok(())
+}
+
+/// Look in the parsed values. In the JSON text, a NUL character and a backslash before
+/// `u0000` are hard to tell apart.
+fn has_nul(value: &Value) -> bool {
+    match value {
+        Value::String(text) => text.contains('\0'),
+        Value::Array(items) => items.iter().any(has_nul),
+        Value::Object(fields) => fields
+            .iter()
+            .any(|(key, value)| key.contains('\0') || has_nul(value)),
+        _ => false,
+    }
+}
+
+/// The time `now`, but always later than `old`. So a version never repeats, also if the
+/// clock moves back. Postgres stores microseconds, so `now` has no nanoseconds.
+fn after(now: DateTime<FixedOffset>, old: DateTime<FixedOffset>) -> DateTime<FixedOffset> {
+    now.trunc_subsecs(6).max(old + TimeDelta::microseconds(1))
+}
+
+/// Read the site and lock its row until the transaction ends. So the version check and
+/// the write occur as one step.
+async fn locked_site(txn: &DatabaseTransaction, tenant_id: Uuid) -> AppResult<sites::Model> {
+    sites::Entity::find_by_id(tenant_id)
+        .lock(LockType::Update)
+        .one(txn)
+        .await?
+        .ok_or(AppError::NotFound)
+}
+
+impl From<sites::Model> for SiteVersions {
+    fn from(site: sites::Model) -> Self {
+        Self {
+            updated_at: site.updated_at,
+            published_at: site.published_at,
+        }
+    }
+}
+
 impl From<sites::Model> for Site {
     fn from(site: sites::Model) -> Self {
         Self {
@@ -80,6 +140,7 @@ impl From<sites::Model> for Site {
             security_level: site.security_level,
             updated_at: site.updated_at,
             published_at: site.published_at,
+            draft: site.draft,
         }
     }
 }
@@ -168,6 +229,96 @@ async fn update_site_settings(
     Ok(Json(site.into()))
 }
 
+#[derive(Deserialize, ToSchema)]
+struct SiteDraftBody {
+    #[schema(value_type = Object)]
+    draft: Value,
+    /// The `updated_at` of the draft that this draft comes from.
+    updated_at: DateTime<FixedOffset>,
+}
+
+/// Save the draft of the site. Guests do not see it before a publish.
+#[utoipa::path(put, path = "/{tenant_id}/site/draft", operation_id = "saveSiteDraft", tag = "sites",
+    params(("tenant_id" = Uuid, Path)), request_body = SiteDraftBody,
+    security(("session" = [])), responses(
+    (status = 200, description = "The dates of the site after the save.", body = SiteVersions),
+    (status = 400, description = "invalid_input", body = ErrorBody),
+    (status = 401, description = "unauthenticated", body = ErrorBody),
+    (status = 403, description = "forbidden_origin, email_not_verified", body = ErrorBody),
+    (status = 404, description = "not_found", body = ErrorBody),
+    (status = 409, description = "draft_conflict", body = ErrorBody),
+    (status = 413, description = "document_too_large", body = ErrorBody),
+    (status = 500, description = "internal", body = ErrorBody),
+))]
+async fn save_site_draft(
+    State(state): State<AppState>,
+    member: TenantMember,
+    ApiJson(body): ApiJson<SiteDraftBody>,
+) -> AppResult<Json<SiteVersions>> {
+    check_document(&body.draft)?;
+    let txn = state.db.begin().await?;
+    let site = locked_site(&txn, member.tenant.id).await?;
+    if site.updated_at != body.updated_at {
+        // A client repeats a save if it does not get the response. That is not a conflict.
+        return if site.draft == body.draft {
+            Ok(Json(site.into()))
+        } else {
+            Err(AppError::DraftConflict)
+        };
+    }
+    let updated_at = after(Utc::now().fixed_offset(), site.updated_at);
+    let mut active = site.into_active_model();
+    active.draft = Set(body.draft);
+    active.updated_at = Set(updated_at);
+    // The response holds the stored values. The client sends `updated_at` back.
+    let saved = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Json(saved.into()))
+}
+
+#[derive(Deserialize, ToSchema)]
+struct PublishBody {
+    /// The `updated_at` of the draft that the member sees.
+    updated_at: DateTime<FixedOffset>,
+}
+
+/// Publish the draft of the site. Guests then see it.
+#[utoipa::path(post, path = "/{tenant_id}/site/publish", operation_id = "publishSite", tag = "sites",
+    params(("tenant_id" = Uuid, Path)), request_body = PublishBody,
+    security(("session" = [])), responses(
+    (status = 200, description = "The dates of the site after the publish.", body = SiteVersions),
+    (status = 400, description = "invalid_input", body = ErrorBody),
+    (status = 401, description = "unauthenticated", body = ErrorBody),
+    (status = 403, description = "forbidden_origin, email_not_verified", body = ErrorBody),
+    (status = 404, description = "not_found", body = ErrorBody),
+    (status = 409, description = "draft_conflict", body = ErrorBody),
+    (status = 500, description = "internal", body = ErrorBody),
+))]
+async fn publish_site(
+    State(state): State<AppState>,
+    member: TenantMember,
+    ApiJson(body): ApiJson<PublishBody>,
+) -> AppResult<Json<SiteVersions>> {
+    let txn = state.db.begin().await?;
+    let site = locked_site(&txn, member.tenant.id).await?;
+    // Without this check, a member can publish an edit that the member did not see.
+    if site.updated_at != body.updated_at {
+        return Err(AppError::DraftConflict);
+    }
+    let now = Utc::now().fixed_offset();
+    let published_at = site
+        .published_at
+        .map_or(now.trunc_subsecs(6), |old| after(now, old))
+        .max(site.updated_at);
+    let draft = site.draft.clone();
+    let mut active = site.into_active_model();
+    active.published = Set(Some(draft));
+    active.published_at = Set(Some(published_at));
+    let saved = active.update(&txn).await?;
+    txn.commit().await?;
+    Ok(Json(saved.into()))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -219,5 +370,70 @@ mod tests {
         assert_eq!(pages[0]["slug"], "_gate");
         assert_eq!(pages[1]["slug"], "");
         assert_ne!(pages[0]["id"], pages[1]["id"]);
+    }
+
+    /// A valid document with a compact JSON text of `len` bytes.
+    fn document_of_len(len: usize) -> Value {
+        let empty = json!({ "schemaVersion": 1, "text": "" });
+        let overhead = serde_json::to_vec(&empty).unwrap().len();
+        let document = json!({ "schemaVersion": 1, "text": "a".repeat(len - overhead) });
+        assert_eq!(serde_json::to_vec(&document).unwrap().len(), len);
+        document
+    }
+
+    #[test]
+    fn accepts_the_default_document() {
+        assert!(check_document(&default_document()).is_ok());
+    }
+
+    #[test]
+    fn rejects_a_wrong_schema_version() {
+        for bad in [
+            json!({}),
+            json!({ "schemaVersion": 2 }),
+            json!({ "schemaVersion": "1" }),
+            json!([]),
+            json!(null),
+        ] {
+            assert!(
+                matches!(check_document(&bad), Err(AppError::InvalidInput)),
+                "{bad}"
+            );
+        }
+    }
+
+    #[test]
+    fn accepts_the_size_limit() {
+        assert!(check_document(&document_of_len(524_288)).is_ok());
+        assert!(matches!(
+            check_document(&document_of_len(524_289)),
+            Err(AppError::DocumentTooLarge)
+        ));
+    }
+
+    #[test]
+    fn rejects_a_nul_character() {
+        for bad in [
+            json!({ "schemaVersion": 1, "pages": [{ "title": "a\u{0}b" }] }),
+            json!({ "schemaVersion": 1, "pages": [{ "a\u{0}b": 1 }] }),
+        ] {
+            assert!(
+                matches!(check_document(&bad), Err(AppError::InvalidInput)),
+                "{bad}"
+            );
+        }
+        // A backslash and letters are not a NUL character.
+        let text = json!({ "schemaVersion": 1, "title": r"\u0000" });
+        assert!(check_document(&text).is_ok());
+    }
+
+    #[test]
+    fn a_new_version_is_later_than_the_old_version() {
+        let old = DateTime::parse_from_rfc3339("2027-01-01T00:00:00.000005Z").unwrap();
+        let earlier = DateTime::parse_from_rfc3339("2026-01-01T00:00:00Z").unwrap();
+        let later = DateTime::parse_from_rfc3339("2028-01-01T00:00:00Z").unwrap();
+        // The clock moved back.
+        assert_eq!(after(earlier, old), old + TimeDelta::microseconds(1));
+        assert_eq!(after(later, old), later);
     }
 }

@@ -20,6 +20,8 @@ pub enum AppError {
     EmailTaken,
     AlreadyMember,
     SlugTaken,
+    DraftConflict,
+    DocumentTooLarge,
     RateLimited,
     Internal(anyhow::Error),
 }
@@ -39,6 +41,8 @@ pub enum ErrorCode {
     EmailTaken,
     AlreadyMember,
     SlugTaken,
+    DraftConflict,
+    DocumentTooLarge,
     RateLimited,
     Internal,
 }
@@ -65,6 +69,8 @@ impl AppError {
             Self::EmailTaken => (StatusCode::CONFLICT, ErrorCode::EmailTaken),
             Self::AlreadyMember => (StatusCode::CONFLICT, ErrorCode::AlreadyMember),
             Self::SlugTaken => (StatusCode::CONFLICT, ErrorCode::SlugTaken),
+            Self::DraftConflict => (StatusCode::CONFLICT, ErrorCode::DraftConflict),
+            Self::DocumentTooLarge => (StatusCode::PAYLOAD_TOO_LARGE, ErrorCode::DocumentTooLarge),
             Self::RateLimited => (StatusCode::TOO_MANY_REQUESTS, ErrorCode::RateLimited),
             Self::Internal(_) => (StatusCode::INTERNAL_SERVER_ERROR, ErrorCode::Internal),
         }
@@ -114,6 +120,8 @@ mod tests {
             (AppError::EmailTaken, "email_taken"),
             (AppError::AlreadyMember, "already_member"),
             (AppError::SlugTaken, "slug_taken"),
+            (AppError::DraftConflict, "draft_conflict"),
+            (AppError::DocumentTooLarge, "document_too_large"),
             (AppError::RateLimited, "rate_limited"),
             (AppError::Internal(anyhow::anyhow!("x")), "internal"),
         ];

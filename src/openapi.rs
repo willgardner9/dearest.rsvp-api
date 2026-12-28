@@ -127,6 +127,8 @@ mod tests {
             ("POST", "/invites/{token}/accept"),
             ("GET", "/tenants/{tenant_id}/site"),
             ("PUT", "/tenants/{tenant_id}/site/settings"),
+            ("PUT", "/tenants/{tenant_id}/site/draft"),
+            ("POST", "/tenants/{tenant_id}/site/publish"),
         ]
         .into_iter()
         .map(|(method, path)| (method.to_owned(), path.to_owned()))
@@ -176,6 +178,8 @@ mod tests {
             "acceptInvite",
             "getSite",
             "updateSiteSettings",
+            "saveSiteDraft",
+            "publishSite",
         ];
         expected.sort();
         assert_eq!(ids, expected);
@@ -228,6 +232,25 @@ mod tests {
             site["properties"]["published_at"]["type"],
             serde_json::json!(["string", "null"])
         );
+    }
+
+    #[test]
+    fn site_versions_published_at_is_required_and_nullable() {
+        let spec = serde_json::to_value(spec()).unwrap();
+        let versions = &spec["components"]["schemas"]["SiteVersions"];
+        let required = versions["required"].as_array().unwrap();
+        assert!(required.iter().any(|name| name == "published_at"));
+        assert_eq!(
+            versions["properties"]["published_at"]["type"],
+            serde_json::json!(["string", "null"])
+        );
+    }
+
+    #[test]
+    fn site_draft_is_an_object() {
+        let spec = serde_json::to_value(spec()).unwrap();
+        let site = &spec["components"]["schemas"]["Site"];
+        assert_eq!(site["properties"]["draft"]["type"], "object");
     }
 
     #[test]

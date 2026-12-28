@@ -88,6 +88,40 @@ async fn returns_the_published_document_not_the_draft() {
 }
 
 #[tokio::test]
+async fn draft_is_private_until_publish() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let before = app.internal_get(SITE_PATH).await;
+    assert_eq!(before.status, StatusCode::OK);
+    let draft = json!({ "schemaVersion": 1, "theme": {}, "pages": [] });
+    let version = row(&app, tenant).await.updated_at;
+
+    let saved = app
+        .request(
+            Method::PUT,
+            &format!("/tenants/{tenant}/site/draft"),
+            Some(json!({ "draft": draft, "updated_at": version })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    let private = app.internal_get(SITE_PATH).await;
+    assert_eq!(private.body, before.body);
+
+    let published = app
+        .request(
+            Method::POST,
+            &format!("/tenants/{tenant}/site/publish"),
+            Some(json!({ "updated_at": saved.body["updated_at"] })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(published.status, StatusCode::OK, "{:?}", published.body);
+    let public = app.internal_get(SITE_PATH).await;
+    assert_eq!(public.body["document"], draft);
+}
+
+#[tokio::test]
 async fn unknown_slug_gives_404() {
     let app = TestApp::spawn().await;
     site(&app).await;

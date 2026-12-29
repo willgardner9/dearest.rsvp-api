@@ -1,11 +1,11 @@
 //! The JSON bodies that handlers return.
 
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::sites::SecurityLevel;
+use crate::entities::{sites::SecurityLevel, tenants};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -32,6 +32,19 @@ pub struct MembershipSummary {
 pub struct Tenant {
     pub id: Uuid,
     pub name: String,
+    /// The calendar day of the wedding. It has no time zone.
+    #[schema(required = true)]
+    pub wedding_date: Option<NaiveDate>,
+}
+
+impl From<tenants::Model> for Tenant {
+    fn from(model: tenants::Model) -> Self {
+        Self {
+            id: model.id,
+            name: model.name,
+            wedding_date: model.wedding_date,
+        }
+    }
 }
 
 #[derive(Serialize, ToSchema)]

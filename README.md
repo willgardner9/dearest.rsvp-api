@@ -50,6 +50,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `POST /invites/{token}/accept` | anyone | Accept an invite. A new user sends `name` and `password`. |
 | `POST /tenants` | Verified | Create a tenant. |
 | `GET /tenants/{tenant_id}` | Verified member | Tenant details. |
+| `PUT /tenants/{tenant_id}` | Verified member | Set the `name` (1 to 200 characters) and the `wedding_date` (`YYYY-MM-DD`, year 2000 to 2100). The body must have both fields. A `wedding_date` of `null` removes the date. |
 | `GET /tenants/{tenant_id}/members` | Verified member | List the members. |
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
@@ -69,7 +70,7 @@ The API also listens on a second port, 3001. The `sites` server reads a publishe
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, and the tenant name. `404` for an unknown slug and for a site that is not published. |
+| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
 
 This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its response holds the site password and the gated pages.
 
@@ -118,6 +119,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | --- | --- |
 | `m20261114_000001_create_auth_tables` | `users`, `tenants`, `user_tenant_memberships`, `sessions`, `email_tokens`, `invites` |
 | `m20261127_000001_create_sites_table` | `sites` |
+| `m20261229_000001_add_wedding_date` | `tenants` (adds the `wedding_date` column) |
 
 Install the SeaORM CLI one time:
 

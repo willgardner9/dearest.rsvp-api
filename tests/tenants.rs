@@ -1,9 +1,42 @@
 mod common;
 
 use axum::http::{Method, StatusCode};
-use common::TestApp;
-use serde_json::json;
+use common::{TestApp, TestResponse};
+use serde_json::{Value, json};
 use uuid::Uuid;
+
+async fn update_tenant(app: &TestApp, cookie: &str, id: Uuid, body: Value) -> TestResponse {
+    app.request(
+        Method::PUT,
+        &format!("/tenants/{id}"),
+        Some(body),
+        Some(cookie),
+    )
+    .await
+}
+
+async fn tenant_body(app: &TestApp, cookie: &str, id: Uuid) -> Value {
+    let response = app
+        .request(Method::GET, &format!("/tenants/{id}"), None, Some(cookie))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    response.body
+}
+
+/// A verified user and a wedding that has a name and a date.
+async fn dated_tenant(app: &TestApp) -> (String, Uuid, Value) {
+    let cookie = app.verified_user("alex@example.com").await;
+    let id = app.create_tenant(&cookie, "Alex & Sam").await;
+    let saved = update_tenant(
+        app,
+        &cookie,
+        id,
+        json!({ "name": "Alex & Sam", "wedding_date": "2027-06-12" }),
+    )
+    .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+    (cookie, id, saved.body)
+}
 
 #[tokio::test]
 async fn unverified_user_cannot_create_tenant() {
@@ -129,7 +162,7 @@ async fn member_can_read_tenant_and_members() {
     assert_eq!(tenant.status, StatusCode::OK);
     assert_eq!(
         tenant.body,
-        json!({ "id": id.to_string(), "name": "Alex & Sam" })
+        json!({ "id": id.to_string(), "name": "Alex & Sam", "wedding_date": null })
     );
     let members = app
         .request(
@@ -214,4 +247,123 @@ async fn unverified_user_gets_403_on_tenant_routes() {
         .await;
     assert_eq!(response.status, StatusCode::FORBIDDEN);
     assert_eq!(response.body, json!({ "error": "email_not_verified" }));
+}
+
+#[tokio::test]
+async fn member_can_change_the_name_and_the_date() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user("alex@example.com").await;
+    let id = app.create_tenant(&cookie, "Alex & Sam").await;
+
+    let response = update_tenant(
+        &app,
+        &cookie,
+        id,
+        json!({ "name": "  Sam & Alex ", "wedding_date": "2027-06-12" }),
+    )
+    .await;
+
+    let expected =
+        json!({ "id": id.to_string(), "name": "Sam & Alex", "wedding_date": "2027-06-12" });
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body, expected);
+    assert_eq!(tenant_body(&app, &cookie, id).await, expected);
+    let me = app
+        .request(Method::GET, "/auth/me", None, Some(&cookie))
+        .await;
+    assert_eq!(me.body["memberships"][0]["tenant_name"], "Sam & Alex");
+}
+
+#[tokio::test]
+async fn null_removes_the_date() {
+    let app = TestApp::spawn().await;
+    let (cookie, id, _) = dated_tenant(&app).await;
+
+    let response = update_tenant(
+        &app,
+        &cookie,
+        id,
+        json!({ "name": "Alex & Sam", "wedding_date": null }),
+    )
+    .await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["wedding_date"], Value::Null);
+    assert_eq!(tenant_body(&app, &cookie, id).await, response.body);
+}
+
+#[tokio::test]
+async fn update_needs_both_fields() {
+    let app = TestApp::spawn().await;
+    let (cookie, id, before) = dated_tenant(&app).await;
+
+    for body in [
+        json!({ "name": "X" }),
+        json!({ "wedding_date": "2027-06-12" }),
+    ] {
+        let response = update_tenant(&app, &cookie, id, body.clone()).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(response.body, json!({ "error": "invalid_input" }), "{body}");
+    }
+    assert_eq!(tenant_body(&app, &cookie, id).await, before);
+}
+
+#[tokio::test]
+async fn update_rejects_bad_input() {
+    let app = TestApp::spawn().await;
+    let (cookie, id, before) = dated_tenant(&app).await;
+
+    let mut bodies = vec![
+        json!({ "name": "   ", "wedding_date": null }),
+        json!({ "name": "a".repeat(201), "wedding_date": null }),
+    ];
+    for date in [
+        "",
+        "2027-02-30",
+        "12/06/2027",
+        "1999-12-31",
+        "2101-01-01",
+        "2027-06-12T00:00:00Z",
+    ] {
+        bodies.push(json!({ "name": "X", "wedding_date": date }));
+    }
+    for body in bodies {
+        let response = update_tenant(&app, &cookie, id, body.clone()).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(response.body, json!({ "error": "invalid_input" }), "{body}");
+    }
+    assert_eq!(tenant_body(&app, &cookie, id).await, before);
+}
+
+#[tokio::test]
+async fn update_accepts_the_date_limits() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user("alex@example.com").await;
+    let id = app.create_tenant(&cookie, "Alex & Sam").await;
+
+    for date in ["2000-01-01", "2100-12-31"] {
+        let body = json!({ "name": "Alex & Sam", "wedding_date": date });
+        let response = update_tenant(&app, &cookie, id, body).await;
+        assert_eq!(response.status, StatusCode::OK, "{date}");
+        assert_eq!(response.body["wedding_date"], date);
+    }
+}
+
+#[tokio::test]
+async fn non_member_cannot_update() {
+    let app = TestApp::spawn().await;
+    let (owner, id, before) = dated_tenant(&app).await;
+    let other = app.verified_user("eve@example.com").await;
+    let body = json!({ "name": "Eve", "wedding_date": null });
+
+    let response = update_tenant(&app, &other, id, body.clone()).await;
+    assert_eq!(response.status, StatusCode::NOT_FOUND);
+    assert_eq!(response.body, json!({ "error": "not_found" }));
+
+    let anonymous = app
+        .request(Method::PUT, &format!("/tenants/{id}"), Some(body), None)
+        .await;
+    assert_eq!(anonymous.status, StatusCode::UNAUTHORIZED);
+
+    assert_eq!(tenant_body(&app, &owner, id).await, before);
 }

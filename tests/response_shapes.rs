@@ -137,7 +137,10 @@ async fn create_tenant_body() {
         .await;
     assert_eq!(response.status, StatusCode::CREATED);
     redact_id(&mut response.body, "/id");
-    assert_eq!(response.body, json!({ "id": "<id>", "name": "Alex & Sam" }));
+    assert_eq!(
+        response.body,
+        json!({ "id": "<id>", "name": "Alex & Sam", "wedding_date": null })
+    );
 }
 
 #[tokio::test]
@@ -156,7 +159,7 @@ async fn get_tenant_body() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(
         response.body,
-        json!({ "id": tenant.to_string(), "name": "Alex & Sam" })
+        json!({ "id": tenant.to_string(), "name": "Alex & Sam", "wedding_date": null })
     );
 }
 

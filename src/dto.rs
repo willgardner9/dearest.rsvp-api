@@ -5,7 +5,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::{sites::SecurityLevel, tenants};
+use crate::entities::{guests, sites::SecurityLevel, tenants};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -82,6 +82,36 @@ pub struct InvitePreview {
 #[derive(Serialize, ToSchema)]
 pub struct AcceptedInvite {
     pub tenant_id: Uuid,
+}
+
+/// One or more guests who get one invitation.
+#[derive(Serialize, ToSchema)]
+pub struct Party {
+    pub id: Uuid,
+    #[schema(required = true)]
+    pub address: Option<String>,
+    pub guests: Vec<Guest>,
+}
+
+#[derive(Serialize, ToSchema)]
+pub struct Guest {
+    pub id: Uuid,
+    pub name: String,
+    #[schema(required = true)]
+    pub email: Option<String>,
+    #[schema(required = true)]
+    pub phone: Option<String>,
+}
+
+impl From<guests::Model> for Guest {
+    fn from(model: guests::Model) -> Self {
+        Self {
+            id: model.id,
+            name: model.name,
+            email: model.email,
+            phone: model.phone,
+        }
+    }
 }
 
 /// The settings, the dates and the draft of a site. It has no `Debug`, so a log statement

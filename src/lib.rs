@@ -9,6 +9,7 @@ pub mod internal;
 pub mod invites;
 pub mod json;
 pub mod openapi;
+pub mod parties;
 pub mod rate_limit;
 pub mod sites;
 pub mod tenants;

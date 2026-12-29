@@ -55,6 +55,10 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
+| `GET /tenants/{tenant_id}/parties` | Verified member | All parties of the guest list, with their guests. |
+| `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests. The API saves all of them or none of them. |
+| `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. |
+| `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
@@ -120,6 +124,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20261114_000001_create_auth_tables` | `users`, `tenants`, `user_tenant_memberships`, `sessions`, `email_tokens`, `invites` |
 | `m20261127_000001_create_sites_table` | `sites` |
 | `m20261229_000001_add_wedding_date` | `tenants` (adds the `wedding_date` column) |
+| `m20261229_000002_create_guest_tables` | `parties`, `guests` |
 
 Install the SeaORM CLI one time:
 
@@ -143,13 +148,13 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261229_000001_add_wedding_date` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261229_000001_add_wedding_date' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261229_000002_create_guest_tables` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261229_000002_create_guest_tables' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` removes the column `wedding_date` from the `tenants` table. You lose all saved wedding dates. The slugs and site documents stay.
+Warning: `down` deletes the tables `parties` and `guests`. You lose all parties and all guests. The wedding dates, the slugs and the site documents stay.
 
-Warning: `migration down -n 1` removes the last migration that ran. If `m20261229_000001_add_wedding_date` did not run, the last migration is `m20261127_000001_create_sites_table`. Its `down` removes the `sites` table. You lose all slugs and site documents, and the links that guests have stop. `sites` can show its last copy of a page for 1 hour at most. This occurs if the new container failed before it ran the migration. Always do step 3 before step 4.
+Warning: `migration down -n 1` removes the last migration that ran. If `m20261229_000002_create_guest_tables` did not run, the last migration is `m20261229_000001_add_wedding_date`. Its `down` removes the column `wedding_date`, and you lose all saved wedding dates. The new container can fail before it runs the migration. Always do step 3 before step 4.
 
 To go back to the previous API image:
 
@@ -162,24 +167,25 @@ To go back to the previous API image:
      ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
    ```
 
-   The output shows the status of each migration. This is the output when the wedding date migration ran:
+   The output shows the status of each migration. This is the output when the guest tables migration ran:
 
    ```text
    Migration 'm20261114_000001_create_auth_tables'... Applied
    Migration 'm20261127_000001_create_sites_table'... Applied
    Migration 'm20261229_000001_add_wedding_date'... Applied
+   Migration 'm20261229_000002_create_guest_tables'... Applied
    ```
 
-4. Read the status of `m20261229_000001_add_wedding_date`.
-   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261229_000001_add_wedding_date'`. If it names a different migration, stop and ask for help.
-   - If the status is `Pending`, do not run `down`. The column `wedding_date` does not exist. Go to step 5.
+4. Read the status of `m20261229_000002_create_guest_tables`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261229_000002_create_guest_tables'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The tables `parties` and `guests` do not exist. Go to step 5.
 5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
 6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
 7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
 
 `-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the row in `seaql_migrations`. The column stays, so the next deploy of the new code fails when it tries to add the column (`column "wedding_date" of relation "tenants" already exists`).
+Do not only delete the row in `seaql_migrations`. The tables stay, so the next deploy of the new code fails when it tries to make them (`relation "parties" already exists`).
 
 ## Tests
 

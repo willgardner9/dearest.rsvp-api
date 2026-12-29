@@ -8,7 +8,7 @@ use utoipa::{
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, invites, sites, tenants,
+    AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, invites, parties, sites, tenants,
 };
 
 #[derive(OpenApi)]
@@ -37,6 +37,7 @@ pub fn router() -> OpenApiRouter<AppState> {
             "/tenants",
             tenants::router()
                 .merge(invites::tenant_routes())
+                .merge(parties::tenant_routes())
                 .merge(sites::tenant_routes()),
         )
         .nest("/invites", invites::public_router())
@@ -130,6 +131,10 @@ mod tests {
             ("PUT", "/tenants/{tenant_id}/site/settings"),
             ("PUT", "/tenants/{tenant_id}/site/draft"),
             ("POST", "/tenants/{tenant_id}/site/publish"),
+            ("GET", "/tenants/{tenant_id}/parties"),
+            ("POST", "/tenants/{tenant_id}/parties"),
+            ("PUT", "/tenants/{tenant_id}/parties/{party_id}"),
+            ("DELETE", "/tenants/{tenant_id}/parties/{party_id}"),
         ]
         .into_iter()
         .map(|(method, path)| (method.to_owned(), path.to_owned()))
@@ -182,6 +187,10 @@ mod tests {
             "updateSiteSettings",
             "saveSiteDraft",
             "publishSite",
+            "listParties",
+            "createParties",
+            "updateParty",
+            "deleteParty",
         ];
         expected.sort();
         assert_eq!(ids, expected);

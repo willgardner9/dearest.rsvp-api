@@ -465,3 +465,32 @@ async fn accept_invite_body_new_account() {
     assert_eq!(response.status, StatusCode::OK);
     assert_eq!(response.body, json!({ "tenant_id": tenant.to_string() }));
 }
+
+#[tokio::test]
+async fn party_body_has_party_shape() {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user(OWNER).await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/tenants/{tenant}/parties"),
+            Some(json!({ "parties": [{ "address": null, "guests": [
+                { "name": "John", "email": "john@x.com", "phone": null },
+            ] }] })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED);
+    let mut body = response.body;
+    redact_id(&mut body, "/0/id");
+    redact_id(&mut body, "/0/guests/0/id");
+    assert_eq!(
+        body,
+        json!([{
+            "id": "<id>",
+            "address": null,
+            "guests": [{ "id": "<id>", "name": "John", "email": "john@x.com", "phone": null }],
+        }])
+    );
+}

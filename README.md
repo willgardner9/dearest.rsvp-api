@@ -55,7 +55,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
-| `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the slug. The first save makes the site and publishes it. |
+| `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
 | `POST /tenants/{tenant_id}/site/publish` | Verified member | Publish the draft. Send its `updated_at`. `409` if the draft is different. |
 

@@ -70,6 +70,27 @@ async fn published_site_body() {
 }
 
 #[tokio::test]
+async fn password_site_gives_the_password() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let saved = app
+        .request(
+            Method::PUT,
+            &format!("/tenants/{tenant}/site/settings"),
+            Some(json!({ "security_level": "password", "password": "Sunflower" })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+
+    let response = app.internal_get(SITE_PATH).await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body["security_level"], "password");
+    assert_eq!(response.body["password"], "Sunflower");
+}
+
+#[tokio::test]
 async fn returns_the_published_document_not_the_draft() {
     let app = TestApp::spawn().await;
     site(&app).await;

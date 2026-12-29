@@ -28,6 +28,16 @@ async fn save_slug(app: &TestApp, cookie: &str, tenant: Uuid, slug: &str) -> Tes
     .await
 }
 
+async fn save_settings(app: &TestApp, cookie: &str, tenant: Uuid, body: Value) -> TestResponse {
+    app.request(
+        Method::PUT,
+        &format!("/tenants/{tenant}/site/settings"),
+        Some(body),
+        Some(cookie),
+    )
+    .await
+}
+
 /// A well-formed version for requests that fail before the version check.
 const NO_VERSION: &str = "2027-01-01T00:00:00Z";
 
@@ -454,4 +464,153 @@ async fn draft_and_publish_without_a_site() {
         assert_eq!(response.body, json!({ "error": "not_found" }));
     }
     assert_eq!(row_count(&app).await, 0);
+}
+
+/// Set the level `password` with the password `Sunflower`.
+async fn lock_site(app: &TestApp, cookie: &str, tenant: Uuid) -> TestResponse {
+    let body = json!({ "security_level": "password", "password": " Sunflower " });
+    let response = save_settings(app, cookie, tenant, body).await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    response
+}
+
+/// Each body gives `400 invalid_input`, and the row does not change.
+async fn assert_rejected(app: &TestApp, cookie: &str, tenant: Uuid, bodies: &[Value]) {
+    let before = row(app, tenant).await;
+    for body in bodies {
+        let response = save_settings(app, cookie, tenant, body.clone()).await;
+        assert_eq!(response.status, StatusCode::BAD_REQUEST, "{body}");
+        assert_eq!(response.body, json!({ "error": "invalid_input" }), "{body}");
+    }
+    assert_eq!(row(app, tenant).await, before);
+}
+
+#[tokio::test]
+async fn password_level_needs_a_password() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let body = json!({ "security_level": "password" });
+    assert_rejected(&app, &cookie, tenant, &[body]).await;
+}
+
+#[tokio::test]
+async fn password_save_changes_only_the_security() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let before = row(&app, tenant).await.expect("a row");
+
+    let response = lock_site(&app, &cookie, tenant).await;
+
+    assert_eq!(response.body["security_level"], "password");
+    assert_eq!(response.body["password"], "Sunflower");
+    let after = row(&app, tenant).await.expect("a row");
+    assert_eq!(after.security_level, SecurityLevel::Password);
+    assert_eq!(after.password.as_deref(), Some("Sunflower"));
+    assert_eq!(after.slug, before.slug);
+    assert_eq!(after.draft, before.draft);
+    assert_eq!(after.published, before.published);
+    assert_eq!(after.updated_at, before.updated_at);
+    assert_eq!(after.published_at, before.published_at);
+}
+
+#[tokio::test]
+async fn open_level_keeps_the_password() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    lock_site(&app, &cookie, tenant).await;
+
+    let body = json!({ "security_level": "open" });
+    let open = save_settings(&app, &cookie, tenant, body).await;
+    assert_eq!(open.status, StatusCode::OK, "{:?}", open.body);
+    assert_eq!(open.body["security_level"], "open");
+    assert_eq!(open.body["password"], "Sunflower");
+
+    let body = json!({ "security_level": "password" });
+    let locked = save_settings(&app, &cookie, tenant, body).await;
+    assert_eq!(locked.status, StatusCode::OK, "{:?}", locked.body);
+    assert_eq!(locked.body["password"], "Sunflower");
+}
+
+#[tokio::test]
+async fn slug_save_keeps_the_security() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    lock_site(&app, &cookie, tenant).await;
+
+    let response = save_slug(&app, &cookie, tenant, "sam-and-alex").await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let site = row(&app, tenant).await.expect("a row");
+    assert_eq!(site.slug, "sam-and-alex");
+    assert_eq!(site.security_level, SecurityLevel::Password);
+    assert_eq!(site.password.as_deref(), Some("Sunflower"));
+}
+
+#[tokio::test]
+async fn slug_and_password_saves_at_once_keep_both() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let body = json!({ "security_level": "password", "password": "Sunflower" });
+
+    let (a, b) = tokio::join!(
+        save_slug(&app, &cookie, tenant, "sam-and-alex"),
+        save_settings(&app, &cookie, tenant, body),
+    );
+
+    assert_eq!(a.status, StatusCode::OK, "{:?}", a.body);
+    assert_eq!(b.status, StatusCode::OK, "{:?}", b.body);
+    let site = row(&app, tenant).await.expect("a row");
+    assert_eq!(site.slug, "sam-and-alex");
+    assert_eq!(site.security_level, SecurityLevel::Password);
+    assert_eq!(site.password.as_deref(), Some("Sunflower"));
+}
+
+#[tokio::test]
+async fn pin_level_gives_400() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let body = json!({ "security_level": "pin", "password": "1234" });
+    assert_rejected(&app, &cookie, tenant, &[body]).await;
+}
+
+#[tokio::test]
+async fn unknown_level_gives_400() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let body = json!({ "security_level": "secret" });
+    assert_rejected(&app, &cookie, tenant, &[body]).await;
+}
+
+#[tokio::test]
+async fn bad_password_gives_400() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant, _) = saved_site(&app).await;
+    let bodies = [
+        json!({ "security_level": "password", "password": "   " }),
+        json!({ "password": "a".repeat(101) }),
+    ];
+    assert_rejected(&app, &cookie, tenant, &bodies).await;
+}
+
+#[tokio::test]
+async fn first_save_needs_a_slug() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let bodies = [json!({}), json!({ "security_level": "open" })];
+    assert_rejected(&app, &cookie, tenant, &bodies).await;
+    assert_eq!(row_count(&app).await, 0);
+}
+
+#[tokio::test]
+async fn first_save_can_set_the_password() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let body = json!({ "slug": "alex-and-sam", "security_level": "password", "password": "x" });
+
+    let response = save_settings(&app, &cookie, tenant, body).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let site = row(&app, tenant).await.expect("a row");
+    assert_eq!(site.security_level, SecurityLevel::Password);
+    assert_eq!(site.password.as_deref(), Some("x"));
 }

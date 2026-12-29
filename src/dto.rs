@@ -71,11 +71,15 @@ pub struct AcceptedInvite {
     pub tenant_id: Uuid,
 }
 
-/// The settings, the dates and the draft of a site.
+/// The settings, the dates and the draft of a site. It has no `Debug`, so a log statement
+/// cannot print the password.
 #[derive(Serialize, ToSchema)]
 pub struct Site {
     pub slug: String,
     pub security_level: SecurityLevel,
+    /// The password of the site. The site keeps it also at the level `open`.
+    #[schema(required = true)]
+    pub password: Option<String>,
     /// The time of the last save of the draft.
     pub updated_at: DateTime<FixedOffset>,
     #[schema(required = true)]

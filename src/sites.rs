@@ -17,13 +17,17 @@ use crate::{
     AppState,
     auth::extract::TenantMember,
     dto::{Site, SiteState, SiteVersions},
-    entities::{sites, tenants},
+    entities::{
+        sites::{self, SecurityLevel},
+        tenants,
+    },
     error::{AppError, AppResult, ErrorBody},
     json::ApiJson,
 };
 
 const MIN_SLUG_LEN: usize = 3;
 const MAX_SLUG_LEN: usize = 63;
+const MAX_PASSWORD_CHARS: usize = 100;
 /// The maximum size of a document, as compact JSON text.
 pub const MAX_DOCUMENT_BYTES: usize = 512 * 1024;
 
@@ -49,6 +53,18 @@ pub fn normalize_slug(input: &str) -> AppResult<String> {
         });
     if valid {
         Ok(slug)
+    } else {
+        Err(AppError::InvalidInput)
+    }
+}
+
+/// Trim a site password. It has 1 to 100 characters and no control character.
+pub fn normalize_password(input: &str) -> AppResult<String> {
+    let password = input.trim();
+    let valid = (1..=MAX_PASSWORD_CHARS).contains(&password.chars().count())
+        && !password.chars().any(char::is_control);
+    if valid {
+        Ok(password.to_owned())
     } else {
         Err(AppError::InvalidInput)
     }
@@ -138,6 +154,7 @@ impl From<sites::Model> for Site {
         Self {
             slug: site.slug,
             security_level: site.security_level,
+            password: site.password,
             updated_at: site.updated_at,
             published_at: site.published_at,
             draft: site.draft,
@@ -167,10 +184,15 @@ async fn get_site(
 
 #[derive(Deserialize, ToSchema)]
 struct SiteSettingsBody {
-    slug: String,
+    /// The first save must have it.
+    slug: Option<String>,
+    /// The API does not accept `pin`.
+    security_level: Option<SecurityLevel>,
+    password: Option<String>,
 }
 
 /// Save the settings of the site. The first save makes the site and publishes it.
+/// A field that is not in the body does not change.
 #[utoipa::path(put, path = "/{tenant_id}/site/settings", operation_id = "updateSiteSettings", tag = "sites",
     params(("tenant_id" = Uuid, Path)), request_body = SiteSettingsBody,
     security(("session" = [])), responses(
@@ -187,7 +209,15 @@ async fn update_site_settings(
     member: TenantMember,
     ApiJson(body): ApiJson<SiteSettingsBody>,
 ) -> AppResult<Json<Site>> {
-    let slug = normalize_slug(&body.slug)?;
+    let slug = body.slug.as_deref().map(normalize_slug).transpose()?;
+    let password = body
+        .password
+        .as_deref()
+        .map(normalize_password)
+        .transpose()?;
+    if body.security_level == Some(SecurityLevel::Pin) {
+        return Err(AppError::InvalidInput);
+    }
     let txn = state.db.begin().await?;
     // The lock makes the saves of one tenant run one after the other. Without it, two
     // first saves can reject each other, with a unique violation or with a deadlock.
@@ -197,22 +227,45 @@ async fn update_site_settings(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
+    // Read the site after the lock. So the values that the body does not have come from
+    // the last save.
+    let site = sites::Entity::find_by_id(member.tenant.id)
+        .one(&txn)
+        .await?;
+    let (old_slug, old_level, old_password) = match site {
+        Some(site) => (Some(site.slug), Some(site.security_level), site.password),
+        None => (None, None, None),
+    };
+    let slug = slug.or(old_slug).ok_or(AppError::InvalidInput)?;
+    let security_level = body
+        .security_level
+        .or(old_level)
+        .unwrap_or(SecurityLevel::Open);
+    let password = password.or(old_password);
+    if security_level == SecurityLevel::Password && password.is_none() {
+        return Err(AppError::InvalidInput);
+    }
     let now = Utc::now().fixed_offset();
     let document = default_document();
-    // One statement makes the site, or changes only the slug of the existing site.
+    // One statement makes the site, or changes only the settings of the existing site.
     // `updated_at` is the time of the last draft save, so the update does not change it.
     let saved = sites::Entity::insert(sites::ActiveModel {
         tenant_id: Set(member.tenant.id),
         slug: Set(slug),
+        security_level: Set(security_level),
+        password: Set(password),
         draft: Set(document.clone()),
         published: Set(Some(document)),
         updated_at: Set(now),
         published_at: Set(Some(now)),
-        ..Default::default()
     })
     .on_conflict(
         OnConflict::column(sites::Column::TenantId)
-            .update_column(sites::Column::Slug)
+            .update_columns([
+                sites::Column::Slug,
+                sites::Column::SecurityLevel,
+                sites::Column::Password,
+            ])
             .to_owned(),
     )
     .exec_with_returning(&txn)
@@ -354,6 +407,28 @@ mod tests {
         ] {
             assert!(
                 matches!(normalize_slug(bad), Err(AppError::InvalidInput)),
+                "{bad:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn normalize_password_trims() {
+        assert_eq!(normalize_password("  Sun flower ").unwrap(), "Sun flower");
+    }
+
+    #[test]
+    fn normalize_password_accepts_limits() {
+        for good in ["a", &"é".repeat(100)] {
+            assert_eq!(normalize_password(good).unwrap(), good);
+        }
+    }
+
+    #[test]
+    fn normalize_password_rejects_bad_input() {
+        for bad in ["", "   ", &"a".repeat(101), "a\u{0}b", "a\nb"] {
+            assert!(
+                matches!(normalize_password(bad), Err(AppError::InvalidInput)),
                 "{bad:?}"
             );
         }

@@ -228,6 +228,7 @@ async fn get_site_body() {
             "site": {
                 "slug": "alex-and-sam",
                 "security_level": "open",
+                "password": null,
                 "updated_at": "<date>",
                 "published_at": "<date>",
                 "draft": default_draft(),
@@ -252,6 +253,7 @@ async fn update_site_settings_body() {
         json!({
             "slug": "alex-and-sam",
             "security_level": "open",
+            "password": null,
             "updated_at": "<date>",
             "published_at": "<date>",
             "draft": default_draft(),

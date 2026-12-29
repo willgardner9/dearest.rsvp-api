@@ -232,6 +232,11 @@ mod tests {
             site["properties"]["published_at"]["type"],
             serde_json::json!(["string", "null"])
         );
+        assert!(required.iter().any(|name| name == "password"));
+        assert_eq!(
+            site["properties"]["password"]["type"],
+            serde_json::json!(["string", "null"])
+        );
     }
 
     #[test]

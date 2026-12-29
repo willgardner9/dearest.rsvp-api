@@ -119,6 +119,7 @@ mod tests {
             ("GET", "/auth/me"),
             ("POST", "/tenants"),
             ("GET", "/tenants/{tenant_id}"),
+            ("PUT", "/tenants/{tenant_id}"),
             ("GET", "/tenants/{tenant_id}/members"),
             ("GET", "/tenants/{tenant_id}/invites"),
             ("POST", "/tenants/{tenant_id}/invites"),
@@ -170,6 +171,7 @@ mod tests {
             "confirmPasswordReset",
             "createTenant",
             "getTenant",
+            "updateTenant",
             "listMembers",
             "createInvite",
             "listInvites",
@@ -249,6 +251,24 @@ mod tests {
             versions["properties"]["published_at"]["type"],
             serde_json::json!(["string", "null"])
         );
+    }
+
+    #[test]
+    fn wedding_date_is_required_and_nullable() {
+        let spec = serde_json::to_value(spec()).unwrap();
+        for name in ["Tenant", "UpdateTenantBody"] {
+            let schema = &spec["components"]["schemas"][name];
+            let required = schema["required"].as_array().unwrap();
+            assert!(
+                required.iter().any(|field| field == "wedding_date"),
+                "{name}"
+            );
+            assert_eq!(
+                schema["properties"]["wedding_date"]["type"],
+                serde_json::json!(["string", "null"]),
+                "{name}"
+            );
+        }
     }
 
     #[test]

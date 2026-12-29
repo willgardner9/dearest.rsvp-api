@@ -8,7 +8,7 @@ use axum::{
     extract::{Path, State},
     routing::get,
 };
-use chrono::{DateTime, FixedOffset};
+use chrono::{DateTime, FixedOffset, NaiveDate};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
 use serde::Serialize;
 use serde_json::Value;
@@ -41,6 +41,7 @@ struct PublishedSite {
     password: Option<String>,
     /// The name of the tenant.
     name: String,
+    wedding_date: Option<NaiveDate>,
 }
 
 /// The published site with this slug. A draft is never in the response.
@@ -65,5 +66,6 @@ async fn published_site(
         security_level: site.security_level,
         password: site.password,
         name: tenant.name,
+        wedding_date: tenant.wedding_date,
     }))
 }

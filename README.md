@@ -50,6 +50,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `POST /invites/{token}/accept` | anyone | Accept an invite. A new user sends `name` and `password`. |
 | `POST /tenants` | Verified | Create a tenant. |
 | `GET /tenants/{tenant_id}` | Verified member | Tenant details. |
+| `PUT /tenants/{tenant_id}` | Verified member | Set the `name` (1 to 200 characters) and the `wedding_date` (`YYYY-MM-DD`, year 2000 to 2100). The body must have both fields. A `wedding_date` of `null` removes the date. |
 | `GET /tenants/{tenant_id}/members` | Verified member | List the members. |
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
@@ -69,7 +70,7 @@ The API also listens on a second port, 3001. The `sites` server reads a publishe
 
 | Method and path | Purpose |
 | --- | --- |
-| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, and the tenant name. `404` for an unknown slug and for a site that is not published. |
+| `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
 
 This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its response holds the site password and the gated pages.
 
@@ -118,6 +119,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | --- | --- |
 | `m20261114_000001_create_auth_tables` | `users`, `tenants`, `user_tenant_memberships`, `sessions`, `email_tokens`, `invites` |
 | `m20261127_000001_create_sites_table` | `sites` |
+| `m20261229_000001_add_wedding_date` | `tenants` (adds the `wedding_date` column) |
 
 Install the SeaORM CLI one time:
 
@@ -141,13 +143,13 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261127_000001_create_sites_table` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261127_000001_create_sites_table' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261229_000001_add_wedding_date` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261229_000001_add_wedding_date' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` removes the `sites` table. You lose all slugs and site documents, and the links that guests have stop. `sites` can show its last copy of a page for 1 hour at most.
+Warning: `down` removes the column `wedding_date` from the `tenants` table. You lose all saved wedding dates. The slugs and site documents stay.
 
-Warning: `migration down -n 1` removes the last migration that ran. If `m20261127_000001_create_sites_table` did not run, the last migration is `m20261114_000001_create_auth_tables`. Its `down` drops `invites`, `email_tokens`, `sessions`, `user_tenant_memberships`, `tenants` and `users`. This occurs if the new container failed before it ran the migration. Always do step 3 before step 4.
+Warning: `migration down -n 1` removes the last migration that ran. If `m20261229_000001_add_wedding_date` did not run, the last migration is `m20261127_000001_create_sites_table`. Its `down` removes the `sites` table. You lose all slugs and site documents, and the links that guests have stop. `sites` can show its last copy of a page for 1 hour at most. This occurs if the new container failed before it ran the migration. Always do step 3 before step 4.
 
 To go back to the previous API image:
 
@@ -160,23 +162,24 @@ To go back to the previous API image:
      ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
    ```
 
-   The output shows the status of each migration. This is the output when the `sites` migration ran:
+   The output shows the status of each migration. This is the output when the wedding date migration ran:
 
    ```text
    Migration 'm20261114_000001_create_auth_tables'... Applied
    Migration 'm20261127_000001_create_sites_table'... Applied
+   Migration 'm20261229_000001_add_wedding_date'... Applied
    ```
 
-4. Read the status of `m20261127_000001_create_sites_table`.
-   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261127_000001_create_sites_table'`. If it names a different migration, stop and ask for help.
-   - If the status is `Pending`, do not run `down`. The `sites` table does not exist. Go to step 5.
+4. Read the status of `m20261229_000001_add_wedding_date`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261229_000001_add_wedding_date'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The column `wedding_date` does not exist. Go to step 5.
 5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
 6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
 7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
 
 `-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the row in `seaql_migrations`. The table stays, so the next deploy of the new code fails when it tries to create the table (`relation "sites" already exists`).
+Do not only delete the row in `seaql_migrations`. The column stays, so the next deploy of the new code fails when it tries to add the column (`column "wedding_date" of relation "tenants" already exists`).
 
 ## Tests
 

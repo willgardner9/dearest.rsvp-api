@@ -65,8 +65,33 @@ async fn published_site_body() {
             "security_level": "open",
             "password": null,
             "name": "Alex & Sam",
+            "wedding_date": null,
         })
     );
+}
+
+#[tokio::test]
+async fn gives_the_wedding_date_without_a_publish() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let before = app.internal_get(SITE_PATH).await;
+    assert_eq!(before.status, StatusCode::OK);
+
+    let saved = app
+        .request(
+            Method::PUT,
+            &format!("/tenants/{tenant}"),
+            Some(json!({ "name": "Sam & Alex", "wedding_date": "2027-06-12" })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+
+    let after = app.internal_get(SITE_PATH).await;
+    assert_eq!(after.status, StatusCode::OK);
+    assert_eq!(after.body["name"], "Sam & Alex");
+    assert_eq!(after.body["wedding_date"], "2027-06-12");
+    assert_eq!(after.body["published_at"], before.body["published_at"]);
 }
 
 #[tokio::test]

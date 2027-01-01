@@ -205,3 +205,264 @@ async fn a_different_wedding_gets_404() {
         ["Golf"]
     );
 }
+
+fn guest(id: Option<&str>, name: &str, plus_ones: Value) -> Value {
+    let mut body = json!({ "name": name, "email": null, "phone": null, "tags": [],
+        "plus_ones": plus_ones });
+    if let Some(id) = id {
+        body["id"] = json!(id);
+    } else {
+        body["id"] = Value::Null;
+    }
+    body
+}
+
+fn plus_one(id: Option<&str>) -> Value {
+    json!({ "id": id, "name": null, "email": null, "phone": null, "tags": [] })
+}
+
+fn party_body(guests: Value) -> Value {
+    json!({ "name": null, "tags": [], "address": null, "guests": guests })
+}
+
+/// Add one party of the named guests. Give the party body of the response.
+async fn add_party(app: &TestApp, cookie: &str, tenant: Uuid, names: &[&str]) -> Value {
+    let guests: Vec<Value> = names
+        .iter()
+        .map(|name| {
+            json!({ "name": name, "email": null, "phone": null, "tags": [], "plus_ones": [] })
+        })
+        .collect();
+    let path = format!("/tenants/{tenant}/parties");
+    let body = json!({ "parties": [party_body(json!(guests))] });
+    let response = app
+        .request(Method::POST, &path, Some(body), Some(cookie))
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{:?}", response.body);
+    response.body[0].clone()
+}
+
+async fn save_party(
+    app: &TestApp,
+    cookie: &str,
+    tenant: Uuid,
+    party: &Value,
+    guests: Value,
+) -> Value {
+    let path = format!("/tenants/{tenant}/parties/{}", text(&party["id"]));
+    let response = app
+        .request(Method::PUT, &path, Some(party_body(guests)), Some(cookie))
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    response.body
+}
+
+async fn new_event(app: &TestApp, cookie: &str, tenant: Uuid) -> String {
+    let response = create(app, cookie, tenant, event("Golf", None, None)).await;
+    text(&response.body["id"]).to_owned()
+}
+
+async fn invite(
+    app: &TestApp,
+    cookie: &str,
+    tenant: Uuid,
+    event_id: &str,
+    add: &[&str],
+    remove: &[&str],
+) -> TestResponse {
+    let path = format!("/tenants/{tenant}/events/{event_id}/invites");
+    let body = json!({ "add": add, "remove": remove });
+    app.request(Method::POST, &path, Some(body), Some(cookie))
+        .await
+}
+
+/// The guest IDs of one event, as the list gives them.
+async fn invited(app: &TestApp, cookie: &str, tenant: Uuid, event_id: &str) -> Vec<String> {
+    let body = list(app, cookie, tenant).await.body;
+    let found = body
+        .as_array()
+        .expect("a list")
+        .iter()
+        .find(|event| event["id"] == event_id)
+        .expect("the event");
+    found["guest_ids"]
+        .as_array()
+        .expect("IDs")
+        .iter()
+        .map(|id| text(id).to_owned())
+        .collect()
+}
+
+#[tokio::test]
+async fn invites_add_and_remove() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John", "Amy"]).await;
+    let (john, amy) = (
+        text(&party["guests"][0]["id"]),
+        text(&party["guests"][1]["id"]),
+    );
+    let id = new_event(&app, &cookie, tenant).await;
+
+    let added = invite(&app, &cookie, tenant, &id, &[john, amy], &[]).await;
+    assert_eq!(added.status, StatusCode::OK, "{:?}", added.body);
+    assert_eq!(added.body["guest_ids"], json!([john, amy]));
+    let removed = invite(&app, &cookie, tenant, &id, &[], &[john]).await;
+    assert_eq!(removed.body["guest_ids"], json!([amy]));
+    assert_eq!(invited(&app, &cookie, tenant, &id).await, [amy]);
+}
+
+#[tokio::test]
+async fn invites_keep_the_other_ids() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John", "Amy"]).await;
+    let (john, amy) = (
+        text(&party["guests"][0]["id"]),
+        text(&party["guests"][1]["id"]),
+    );
+    let id = new_event(&app, &cookie, tenant).await;
+
+    invite(&app, &cookie, tenant, &id, &[john], &[]).await;
+    invite(&app, &cookie, tenant, &id, &[amy], &[]).await;
+
+    assert_eq!(invited(&app, &cookie, tenant, &id).await, [john, amy]);
+}
+
+#[tokio::test]
+async fn invites_ignore_a_repeat() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John", "Amy"]).await;
+    let (john, amy) = (
+        text(&party["guests"][0]["id"]),
+        text(&party["guests"][1]["id"]),
+    );
+    let id = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &id, &[john, john], &[]).await;
+
+    let response = invite(&app, &cookie, tenant, &id, &[john], &[amy]).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["guest_ids"], json!([john]));
+}
+
+#[tokio::test]
+async fn invites_reject_an_unknown_guest() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let (other_cookie, other_tenant) = wedding(&app, "sam@example.com").await;
+    let mine = add_party(&app, &cookie, tenant, &["John"]).await;
+    let theirs = add_party(&app, &other_cookie, other_tenant, &["Amy"]).await;
+    let john = text(&mine["guests"][0]["id"]);
+    let amy = text(&theirs["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+
+    let response = invite(&app, &cookie, tenant, &id, &[john, amy], &[]).await;
+
+    assert_invalid(&response, "guest of a different wedding");
+    assert!(invited(&app, &cookie, tenant, &id).await.is_empty());
+}
+
+#[tokio::test]
+async fn invites_reject_add_and_remove_of_one_id() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+
+    let response = invite(&app, &cookie, tenant, &id, &[john], &[john]).await;
+
+    assert_invalid(&response, "add and remove");
+}
+
+#[tokio::test]
+async fn invites_of_a_different_wedding_are_404() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let (other_cookie, other_tenant) = wedding(&app, "sam@example.com").await;
+    let id = new_event(&app, &cookie, tenant).await;
+
+    assert_not_found(&invite(&app, &other_cookie, tenant, &id, &[], &[]).await);
+    assert_not_found(&invite(&app, &other_cookie, other_tenant, &id, &[], &[]).await);
+}
+
+#[tokio::test]
+async fn a_new_plus_one_gets_the_invites_of_its_host() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let first = new_event(&app, &cookie, tenant).await;
+    let second = new_event(&app, &cookie, tenant).await;
+    let third = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &first, &[john], &[]).await;
+    invite(&app, &cookie, tenant, &second, &[john], &[]).await;
+
+    let guests = json!([guest(Some(john), "John", json!([plus_one(None)]))]);
+    let saved = save_party(&app, &cookie, tenant, &party, guests).await;
+    let extra = text(&saved["guests"][0]["plus_ones"][0]["id"]);
+
+    assert_eq!(invited(&app, &cookie, tenant, &first).await, [john, extra]);
+    assert_eq!(invited(&app, &cookie, tenant, &second).await, [john, extra]);
+    assert!(invited(&app, &cookie, tenant, &third).await.is_empty());
+}
+
+#[tokio::test]
+async fn a_removed_plus_one_invite_stays_removed() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &id, &[john], &[]).await;
+    let guests = json!([guest(Some(john), "John", json!([plus_one(None)]))]);
+    let saved = save_party(&app, &cookie, tenant, &party, guests).await;
+    let extra = text(&saved["guests"][0]["plus_ones"][0]["id"]);
+    invite(&app, &cookie, tenant, &id, &[], &[extra]).await;
+
+    let guests = json!([guest(Some(john), "John", json!([plus_one(Some(extra))]))]);
+    save_party(&app, &cookie, tenant, &party, guests).await;
+
+    assert_eq!(invited(&app, &cookie, tenant, &id).await, [john]);
+}
+
+#[tokio::test]
+async fn a_new_guest_has_no_invite() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &id, &[john], &[]).await;
+
+    let guests = json!([
+        guest(Some(john), "John", json!([])),
+        guest(None, "Amy", json!([plus_one(None)])),
+    ]);
+    save_party(&app, &cookie, tenant, &party, guests).await;
+
+    assert_eq!(invited(&app, &cookie, tenant, &id).await, [john]);
+}
+
+#[tokio::test]
+async fn a_removed_guest_or_party_loses_its_invites() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let first = add_party(&app, &cookie, tenant, &["John", "Amy"]).await;
+    let second = add_party(&app, &cookie, tenant, &["Bob"]).await;
+    let john = text(&first["guests"][0]["id"]);
+    let amy = text(&first["guests"][1]["id"]);
+    let bob = text(&second["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &id, &[john, amy, bob], &[]).await;
+
+    let guests = json!([guest(Some(john), "John", json!([]))]);
+    save_party(&app, &cookie, tenant, &first, guests).await;
+    let path = format!("/tenants/{tenant}/parties/{}", text(&second["id"]));
+    app.request(Method::DELETE, &path, None, Some(&cookie))
+        .await;
+
+    assert_eq!(invited(&app, &cookie, tenant, &id).await, [john]);
+}

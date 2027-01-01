@@ -1,7 +1,7 @@
 //! The events of a wedding. A member calls these routes. The internal port does not
 //! give events to a guest.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
@@ -11,7 +11,8 @@ use axum::{
 use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
-    QueryFilter, QueryOrder, QuerySelect, Set, TransactionTrait, sea_query::LockType,
+    QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
+    sea_query::{LockType, OnConflict},
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -22,7 +23,7 @@ use crate::{
     AppState,
     auth::{extract::TenantMember, validate::validate_text},
     dto::WeddingEvent,
-    entities::{event_invites, tenants, wedding_events},
+    entities::{event_invites, guests, parties, tenants, wedding_events},
     error::{AppError, AppResult, ErrorBody},
     json::ApiJson,
 };
@@ -31,12 +32,15 @@ const MAX_EVENTS: u64 = 50;
 const MAX_NAME_LEN: usize = 100;
 const MAX_PLACE_LEN: usize = 200;
 const MAX_NOTE_LEN: usize = 1000;
+/// Postgres accepts 65,535 values in one statement.
+const IDS_PER_STATEMENT: usize = 10_000;
 const EVENT_YEARS: std::ops::RangeInclusive<i32> = 2000..=2100;
 
 pub fn tenant_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new()
         .routes(routes!(list_events, create_event))
         .routes(routes!(update_event, delete_event))
+        .routes(routes!(update_event_invites))
 }
 
 // `deserialize_with` makes a missing field an error, so a client cannot remove a value
@@ -57,6 +61,14 @@ struct EventBody {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     note: Option<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
+struct InvitesBody {
+    /// The guests to invite.
+    add: Vec<Uuid>,
+    /// The guests to remove from the event.
+    remove: Vec<Uuid>,
 }
 
 /// The checked fields of an event.
@@ -290,4 +302,89 @@ async fn delete_event(
         return Err(AppError::NotFound);
     }
     Ok(StatusCode::NO_CONTENT)
+}
+
+/// Add and remove invites of one event. The API changes only the IDs in the body, so a
+/// save by one member keeps the invites of a different member.
+#[utoipa::path(post, path = "/{tenant_id}/events/{event_id}/invites", operation_id = "updateEventInvites", tag = "events",
+    params(("tenant_id" = Uuid, Path), ("event_id" = Uuid, Path)), request_body = InvitesBody,
+    security(("session" = [])), responses(
+    (status = 200, description = "The event with its invites.", body = WeddingEvent),
+    (status = 400, description = "invalid_input", body = ErrorBody),
+    (status = 401, description = "unauthenticated", body = ErrorBody),
+    (status = 403, description = "forbidden_origin, email_not_verified", body = ErrorBody),
+    (status = 404, description = "not_found", body = ErrorBody),
+    (status = 500, description = "internal", body = ErrorBody),
+))]
+async fn update_event_invites(
+    State(state): State<AppState>,
+    member: TenantMember,
+    Path((_, event_id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<InvitesBody>,
+) -> AppResult<Json<WeddingEvent>> {
+    let add: HashSet<Uuid> = body.add.into_iter().collect();
+    let remove: HashSet<Uuid> = body.remove.into_iter().collect();
+    if !add.is_disjoint(&remove) {
+        return Err(AppError::InvalidInput);
+    }
+    let add: Vec<Uuid> = add.into_iter().collect();
+    let remove: Vec<Uuid> = remove.into_iter().collect();
+
+    let txn = state.db.begin().await?;
+    let event = lock_event(&txn, member.tenant.id, &event_id).await?;
+    for ids in add.chunks(IDS_PER_STATEMENT) {
+        // The lock stops a delete of a guest before the commit.
+        let found = guests::Entity::find()
+            .inner_join(parties::Entity)
+            .filter(parties::Column::TenantId.eq(member.tenant.id))
+            .filter(guests::Column::Id.is_in(ids.iter().copied()))
+            .lock(LockType::Share)
+            .all(&txn)
+            .await?
+            .len();
+        if found != ids.len() {
+            return Err(AppError::InvalidInput);
+        }
+        let rows = ids.iter().map(|guest_id| event_invites::ActiveModel {
+            event_id: Set(event.id),
+            guest_id: Set(*guest_id),
+        });
+        event_invites::Entity::insert_many(rows)
+            .on_conflict(
+                OnConflict::columns([
+                    event_invites::Column::EventId,
+                    event_invites::Column::GuestId,
+                ])
+                .do_nothing()
+                .to_owned(),
+            )
+            .exec_without_returning(&txn)
+            .await?;
+    }
+    for ids in remove.chunks(IDS_PER_STATEMENT) {
+        event_invites::Entity::delete_many()
+            .filter(event_invites::Column::EventId.eq(event.id))
+            .filter(event_invites::Column::GuestId.is_in(ids.iter().copied()))
+            .exec(&txn)
+            .await?;
+    }
+    let ids = guest_ids(&txn, event.id).await?;
+    txn.commit().await?;
+    Ok(Json(WeddingEvent::new(event, ids)))
+}
+
+/// Give a new plus one each invite of its host.
+pub async fn copy_invites(
+    db: &impl ConnectionTrait,
+    host_id: Uuid,
+    plus_one_id: Uuid,
+) -> AppResult<()> {
+    db.execute_raw(Statement::from_sql_and_values(
+        db.get_database_backend(),
+        "INSERT INTO event_invites (event_id, guest_id) \
+         SELECT event_id, $1 FROM event_invites WHERE guest_id = $2",
+        [plus_one_id.into(), host_id.into()],
+    ))
+    .await?;
+    Ok(())
 }

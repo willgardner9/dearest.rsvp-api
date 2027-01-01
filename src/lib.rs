@@ -5,6 +5,7 @@ pub mod dto;
 pub mod email;
 pub mod entities;
 pub mod error;
+pub mod identify;
 pub mod internal;
 pub mod invites;
 pub mod json;

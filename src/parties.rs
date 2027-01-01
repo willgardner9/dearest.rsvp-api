@@ -1,7 +1,7 @@
 //! The guest list of a tenant: parties and their guests. A member calls these routes.
 //!
-//! The guest list holds personal data. Do not write it to a log, and do not add it to the
-//! internal port.
+//! The guest list holds personal data. Do not write it to a log. The internal port gives
+//! only the IDs and names of one party to a guest. See `identify`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -24,6 +24,7 @@ use crate::{
     AppState,
     auth::{
         extract::TenantMember,
+        token::new_invite_link_token,
         validate::{normalize_email, validate_name, validate_text},
     },
     dto::{Guest, Party},
@@ -181,6 +182,7 @@ async fn load_parties(db: &DatabaseConnection, tenant_id: Uuid) -> AppResult<Vec
         .map(|row| Party {
             id: row.id,
             address: row.address,
+            invite_token: row.invite_token,
             guests: by_party.remove(&row.id).unwrap_or_default(),
         })
         .collect())
@@ -229,6 +231,7 @@ async fn create_parties(
         let address = check_address(party.address)?;
         // Make the IDs in body order.
         let party_id = Uuid::now_v7();
+        let invite_token = new_invite_link_token();
         let mut members = Vec::new();
         for (position, guest) in party.guests.into_iter().enumerate() {
             let contact = check_contact(&guest.name, guest.email, guest.phone)?;
@@ -241,6 +244,7 @@ async fn create_parties(
                 id: party_id,
                 tenant_id: member.tenant.id,
                 address: address.clone(),
+                invite_token: invite_token.clone(),
                 created_at: now,
                 updated_at: now,
             }
@@ -249,6 +253,7 @@ async fn create_parties(
         made.push(Party {
             id: party_id,
             address,
+            invite_token,
             guests: members,
         });
     }
@@ -343,6 +348,7 @@ async fn update_party(
         .exec(&txn)
         .await?;
     }
+    let invite_token = party.invite_token.clone();
     let mut active = party.into_active_model();
     active.address = Set(address.clone());
     active.updated_at = Set(Utc::now().fixed_offset());
@@ -354,6 +360,7 @@ async fn update_party(
     Ok(Json(Party {
         id: party_id,
         address,
+        invite_token,
         guests: rows.into_iter().map(Guest::from).collect(),
     }))
 }

@@ -2,6 +2,7 @@ mod common;
 
 use axum::http::{Method, StatusCode};
 use common::{TestApp, TestResponse};
+use migration::{Migrator, MigratorTrait};
 use sea_orm::{ConnectionTrait, DatabaseBackend, Statement};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -325,4 +326,62 @@ async fn no_session_gives_401() {
     let path = format!("/tenants/{}/parties", Uuid::now_v7());
     let response = app.request(Method::GET, &path, None, None).await;
     assert_eq!(response.status, StatusCode::UNAUTHORIZED);
+}
+
+#[tokio::test]
+async fn each_new_party_gets_its_own_invite_token() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = create(
+        &app,
+        &cookie,
+        tenant,
+        json!([party(&["John"]), party(&["Amy"])]),
+    )
+    .await;
+    let first = text(&made.body[0]["invite_token"]);
+    let second = text(&made.body[1]["invite_token"]);
+    assert_eq!(first.len(), 16);
+    assert!(
+        first
+            .chars()
+            .all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+    );
+    assert_ne!(first, second);
+    assert_eq!(list(&app, &cookie, tenant).await.body, made.body);
+}
+
+#[tokio::test]
+async fn update_keeps_the_invite_token() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = create(&app, &cookie, tenant, json!([party(&["John"])])).await;
+    let token = text(&made.body[0]["invite_token"]);
+    let body = json!({ "address": null, "guests": [
+        { "id": null, "name": "Zoe", "email": null, "phone": null },
+    ] });
+    let response = update(&app, &cookie, tenant, text(&made.body[0]["id"]), body).await;
+    assert_eq!(response.body["invite_token"], token);
+}
+
+#[tokio::test]
+async fn the_migration_gives_a_token_to_each_old_party() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    Migrator::down(&app.db, Some(1)).await.expect("down");
+    app.db
+        .execute_unprepared(&format!(
+            "INSERT INTO parties (id, tenant_id) VALUES \
+             (gen_random_uuid(), '{tenant}'), (gen_random_uuid(), '{tenant}')"
+        ))
+        .await
+        .expect("old parties");
+
+    Migrator::up(&app.db, None).await.expect("up");
+
+    let body = list(&app, &cookie, tenant).await.body;
+    let first = text(&body[0]["invite_token"]);
+    let second = text(&body[1]["invite_token"]);
+    assert_eq!(first.len(), 16);
+    assert_ne!(first, second);
 }

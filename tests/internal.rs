@@ -214,3 +214,140 @@ async fn internal_app_has_no_public_route() {
     let response = app.internal_get("/health").await;
     assert_eq!(response.status, StatusCode::NOT_FOUND);
 }
+
+/// Add one party and give it back.
+async fn add_party(app: &TestApp, cookie: &str, tenant: Uuid, names: &[&str]) -> Value {
+    let guests: Vec<Value> = names
+        .iter()
+        .map(|name| json!({ "name": name, "email": "a@example.com", "phone": "07700 900123" }))
+        .collect();
+    let response = app
+        .request(
+            Method::POST,
+            &format!("/tenants/{tenant}/parties"),
+            Some(json!({ "parties": [{ "address": "1 High Street", "guests": guests }] })),
+            Some(cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::CREATED, "{:?}", response.body);
+    response.body[0].clone()
+}
+
+/// The party as a guest sees it: no contact details and no address.
+fn guest_view(party: &Value) -> Value {
+    let guests: Vec<Value> = party["guests"]
+        .as_array()
+        .expect("guests")
+        .iter()
+        .map(|guest| json!({ "id": guest["id"], "name": guest["name"] }))
+        .collect();
+    json!({ "id": party["id"], "guests": guests })
+}
+
+fn invite_path(party: &Value) -> String {
+    let token = party["invite_token"].as_str().expect("a token");
+    format!("{SITE_PATH}/invites/{token}")
+}
+
+async fn lookup(app: &TestApp, name: &str) -> common::TestResponse {
+    app.internal_post(
+        &format!("{SITE_PATH}/party-lookup"),
+        json!({ "name": name }),
+    )
+    .await
+}
+
+#[tokio::test]
+async fn an_invite_link_gives_its_party_without_contact_details() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let party = add_party(&app, &cookie, tenant, &["John Smith", "Amanda Smith"]).await;
+    add_party(&app, &cookie, tenant, &["Priya Patel"]).await;
+
+    let response = app.internal_get(&invite_path(&party)).await;
+
+    assert_eq!(response.status, StatusCode::OK);
+    assert_eq!(response.body, guest_view(&party));
+}
+
+#[tokio::test]
+async fn an_unknown_token_gives_404() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    let response = app
+        .internal_get(&format!("{SITE_PATH}/invites/nothing"))
+        .await;
+    assert_not_found(response.status, &response.body);
+}
+
+#[tokio::test]
+async fn a_token_of_a_different_wedding_gives_404() {
+    let app = TestApp::spawn().await;
+    site(&app).await;
+    let cookie = app.verified_user("eve@example.com").await;
+    let tenant = app.create_tenant(&cookie, "Eve & Kim").await;
+    let party = add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    let response = app.internal_get(&invite_path(&party)).await;
+    assert_not_found(response.status, &response.body);
+}
+
+#[tokio::test]
+async fn lookup_ignores_capitals_accents_and_spaces() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let party = add_party(&app, &cookie, tenant, &["Zoë  O'Brien", "Sam Lee"]).await;
+
+    let response = lookup(&app, "  zoe o’BRIEN ").await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body, json!([guest_view(&party)]));
+}
+
+#[tokio::test]
+async fn lookup_gives_each_party_with_the_name() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let first = add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    let second = add_party(&app, &cookie, tenant, &["John Smith", "Amy"]).await;
+    let response = lookup(&app, "John Smith").await;
+    assert_eq!(
+        response.body,
+        json!([guest_view(&first), guest_view(&second)])
+    );
+}
+
+#[tokio::test]
+async fn lookup_gives_no_part_match() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    for name in ["John", "Smith", "John Smit", "", "   "] {
+        let response = lookup(&app, name).await;
+        assert_eq!(response.status, StatusCode::OK, "{name:?}");
+        assert_eq!(response.body, json!([]), "{name:?}");
+    }
+}
+
+#[tokio::test]
+async fn lookup_stays_in_the_wedding_of_the_site() {
+    let app = TestApp::spawn().await;
+    site(&app).await;
+    let cookie = app.verified_user("eve@example.com").await;
+    let tenant = app.create_tenant(&cookie, "Eve & Kim").await;
+    add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    assert_eq!(lookup(&app, "John Smith").await.body, json!([]));
+}
+
+#[tokio::test]
+async fn an_unpublished_site_has_no_party_routes() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let party = add_party(&app, &cookie, tenant, &["John Smith"]).await;
+    execute(&app, "UPDATE sites SET published = NULL").await;
+
+    let by_link = app.internal_get(&invite_path(&party)).await;
+    assert_not_found(by_link.status, &by_link.body);
+    let by_name = lookup(&app, "John Smith").await;
+    assert_not_found(by_name.status, &by_name.body);
+}

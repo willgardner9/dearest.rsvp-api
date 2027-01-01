@@ -243,6 +243,14 @@ impl TestApp {
         send(&self.internal, request).await
     }
 
+    pub async fn internal_post(&self, path: &str, body: Value) -> TestResponse {
+        let request = Request::post(path)
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(Body::from(body.to_string()))
+            .unwrap();
+        send(&self.internal, request).await
+    }
+
     /// Wait until every background task has finished, for example an email send.
     /// This does not depend on timing, so a slow machine cannot make a test fail.
     /// It also makes a "nothing was sent" check exact.

@@ -55,7 +55,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
-| `GET /tenants/{tenant_id}/parties` | Verified member | All parties of the guest list, with their guests. |
+| `GET /tenants/{tenant_id}/parties` | Verified member | All parties of the guest list, with their guests and the `invite_token` of the personal invite link. |
 | `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests. The API saves all of them or none of them. |
 | `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
@@ -75,8 +75,10 @@ The API also listens on a second port, 3001. The `sites` server reads a publishe
 | Method and path | Purpose |
 | --- | --- |
 | `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
+| `GET /internal/sites/{slug}/invites/{token}` | The party of a personal invite link: its `id`, and the `id` and `name` of each guest. `404` for an unknown token and for a site that is not published. |
+| `POST /internal/sites/{slug}/party-lookup` | Send `name`. The parties that have a guest with that full name, in the same form. The match ignores capital letters, accents and extra spaces. An empty list for no match. |
 
-This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its response holds the site password and the gated pages.
+This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its responses hold the site password, the gated pages and the names of guests.
 
 Docker Compose publishes the port only on `127.0.0.1`. To use a different host port, set `INTERNAL_PORT`.
 
@@ -125,6 +127,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20261127_000001_create_sites_table` | `sites` |
 | `m20261229_000001_add_wedding_date` | `tenants` (adds the `wedding_date` column) |
 | `m20261229_000002_create_guest_tables` | `parties`, `guests` |
+| `m20270101_000001_add_guest_invite_links` | `parties` (adds the `invite_token` column), `sites` (removes the level `pin`) |
 
 Install the SeaORM CLI one time:
 
@@ -148,13 +151,13 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20261229_000002_create_guest_tables` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20261229_000002_create_guest_tables' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270101_000001_add_guest_invite_links` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20270101_000001_add_guest_invite_links' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` deletes the tables `parties` and `guests`. You lose all parties and all guests. The wedding dates, the slugs and the site documents stay.
+Warning: `down` removes the column `invite_token`. All invite links that you sent stop working. The next deploy of the new code makes different links. The parties, the guests and the sites stay.
 
-Warning: `migration down -n 1` removes the last migration that ran. If `m20261229_000002_create_guest_tables` did not run, the last migration is `m20261229_000001_add_wedding_date`. Its `down` removes the column `wedding_date`, and you lose all saved wedding dates. The new container can fail before it runs the migration. Always do step 3 before step 4.
+Warning: `migration down -n 1` removes the last migration that ran. If `m20270101_000001_add_guest_invite_links` did not run, the last migration is an older one, and its `down` deletes data. For `m20261229_000002_create_guest_tables`, you lose all parties and guests. Always do step 3 before step 4.
 
 To go back to the previous API image:
 
@@ -167,25 +170,26 @@ To go back to the previous API image:
      ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
    ```
 
-   The output shows the status of each migration. This is the output when the guest tables migration ran:
+   The output shows the status of each migration. This is the output when the invite links migration ran:
 
    ```text
    Migration 'm20261114_000001_create_auth_tables'... Applied
    Migration 'm20261127_000001_create_sites_table'... Applied
    Migration 'm20261229_000001_add_wedding_date'... Applied
    Migration 'm20261229_000002_create_guest_tables'... Applied
+   Migration 'm20270101_000001_add_guest_invite_links'... Applied
    ```
 
-4. Read the status of `m20261229_000002_create_guest_tables`.
-   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20261229_000002_create_guest_tables'`. If it names a different migration, stop and ask for help.
-   - If the status is `Pending`, do not run `down`. The tables `parties` and `guests` do not exist. Go to step 5.
+4. Read the status of `m20270101_000001_add_guest_invite_links`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20270101_000001_add_guest_invite_links'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The column `invite_token` does not exist. Go to step 5.
 5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
 6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
 7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
 
 `-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the row in `seaql_migrations`. The tables stay, so the next deploy of the new code fails when it tries to make them (`relation "parties" already exists`).
+Do not only delete the row in `seaql_migrations`. The column stays, so the next deploy of the new code fails when it tries to add it (`column "invite_token" of relation "parties" already exists`).
 
 ## Tests
 
@@ -242,6 +246,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/email/`: `EmailSender` trait, SMTP sender, test sender, and templates
 - `src/tenants.rs`: `/tenants` routes
 - `src/invites.rs`: `/invites` routes and the invite routes of a tenant
+- `src/identify.rs`: how a guest proves which party they are: the invite link and the name search
 - `src/sites.rs`: the site routes of a tenant, the slug rules, the default document, the document checks, and the publish
 - `src/internal.rs`: the routes of the internal port
 - `src/rate_limit.rs`: client IP extractor and rate limits

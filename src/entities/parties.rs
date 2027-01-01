@@ -10,6 +10,8 @@ pub struct Model {
     pub tenant_id: Uuid,
     #[sea_orm(column_type = "Text", nullable)]
     pub address: Option<String>,
+    #[sea_orm(column_type = "Text", unique)]
+    pub invite_token: String,
     pub created_at: DateTimeWithTimeZone,
     pub updated_at: DateTimeWithTimeZone,
 }

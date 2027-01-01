@@ -55,9 +55,9 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `GET /tenants/{tenant_id}/invites` | Verified member | List the open invites. |
 | `POST /tenants/{tenant_id}/invites` | Verified member | Create an invite, or send it again. |
 | `DELETE /tenants/{tenant_id}/invites/{invite_id}` | Verified member | Cancel an invite. |
-| `GET /tenants/{tenant_id}/parties` | Verified member | All parties of the guest list, with their guests and the `invite_token` of the personal invite link. |
-| `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests. The API saves all of them or none of them. |
-| `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. |
+| `GET /tenants/{tenant_id}/parties` | Verified member | All parties of the guest list, with their `name`, `tags`, guests and the `invite_token` of the personal invite link. Each guest has `tags` and `plus_ones`. |
+| `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests, and this count includes each plus one. A party can have a `name` and `tags`, and a guest can have `tags` and `plus_ones`. The API saves all of them or none of them. |
+| `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the `name`, the `tags`, the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. A plus one stays with its host, and the API deletes it with the host. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
@@ -75,7 +75,7 @@ The API also listens on a second port, 3001. The `sites` server reads a publishe
 | Method and path | Purpose |
 | --- | --- |
 | `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
-| `GET /internal/sites/{slug}/invites/{token}` | The party of a personal invite link: its `id`, and the `id` and `name` of each guest. `404` for an unknown token and for a site that is not published. |
+| `GET /internal/sites/{slug}/invites/{token}` | The party of a personal invite link: its `id`, and the `id`, `name` and `plus_ones` of each guest. A plus one has an `id` and a `name`, which is `null` until it is known. `404` for an unknown token and for a site that is not published. |
 | `POST /internal/sites/{slug}/party-lookup` | Send `name`. The parties that have a guest with that full name, in the same form. The match ignores capital letters, accents and extra spaces. An empty list for no match. |
 
 This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its responses hold the site password, the gated pages and the names of guests.
@@ -128,6 +128,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20261229_000001_add_wedding_date` | `tenants` (adds the `wedding_date` column) |
 | `m20261229_000002_create_guest_tables` | `parties`, `guests` |
 | `m20270101_000001_add_guest_invite_links` | `parties` (adds the `invite_token` column), `sites` (removes the level `pin`) |
+| `m20270101_000002_add_party_names_and_plus_ones` | `parties` (adds `name` and `tags`), `guests` (adds `tags` and `plus_one_of_guest_id`) |
 
 Install the SeaORM CLI one time:
 
@@ -151,13 +152,13 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270101_000001_add_guest_invite_links` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20270101_000001_add_guest_invite_links' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270101_000002_add_party_names_and_plus_ones` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20270101_000002_add_party_names_and_plus_ones' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` removes the column `invite_token`. All invite links that you sent stop working. The next deploy of the new code makes different links. The parties, the guests and the sites stay.
+Warning: `down` deletes all party names, all tags, all guests without a name and all links from a plus one to its host. A named plus one stays as a usual guest. The other parties, guests and sites stay.
 
-Warning: `migration down -n 1` removes the last migration that ran. If `m20270101_000001_add_guest_invite_links` did not run, the last migration is an older one, and its `down` deletes data. For `m20261229_000002_create_guest_tables`, you lose all parties and guests. Always do step 3 before step 4.
+Warning: `migration down -n 1` removes the last migration that ran. If `m20270101_000002_add_party_names_and_plus_ones` did not run, the last migration is an older one, and its `down` deletes data. For `m20270101_000001_add_guest_invite_links`, all invite links that you sent stop working. Always do step 3 before step 4.
 
 To go back to the previous API image:
 
@@ -170,7 +171,7 @@ To go back to the previous API image:
      ghcr.io/<owner>/dearest.rsvp-api:<new commit SHA> migration status
    ```
 
-   The output shows the status of each migration. This is the output when the invite links migration ran:
+   The output shows the status of each migration. This is the output when the latest migration ran:
 
    ```text
    Migration 'm20261114_000001_create_auth_tables'... Applied
@@ -178,18 +179,19 @@ To go back to the previous API image:
    Migration 'm20261229_000001_add_wedding_date'... Applied
    Migration 'm20261229_000002_create_guest_tables'... Applied
    Migration 'm20270101_000001_add_guest_invite_links'... Applied
+   Migration 'm20270101_000002_add_party_names_and_plus_ones'... Applied
    ```
 
-4. Read the status of `m20270101_000001_add_guest_invite_links`.
-   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20270101_000001_add_guest_invite_links'`. If it names a different migration, stop and ask for help.
-   - If the status is `Pending`, do not run `down`. The column `invite_token` does not exist. Go to step 5.
+4. Read the status of `m20270101_000002_add_party_names_and_plus_ones`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20270101_000002_add_party_names_and_plus_ones'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The new columns do not exist. Go to step 5.
 5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
 6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
 7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
 
 `-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the row in `seaql_migrations`. The column stays, so the next deploy of the new code fails when it tries to add it (`column "invite_token" of relation "parties" already exists`).
+Do not only delete the row in `seaql_migrations`. The columns stay, so the next deploy of the new code fails when it tries to add them (`column "name" of relation "parties" already exists`).
 
 ## Tests
 

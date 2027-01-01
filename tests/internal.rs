@@ -215,17 +215,40 @@ async fn internal_app_has_no_public_route() {
     assert_eq!(response.status, StatusCode::NOT_FOUND);
 }
 
-/// Add one party and give it back.
-async fn add_party(app: &TestApp, cookie: &str, tenant: Uuid, names: &[&str]) -> Value {
-    let guests: Vec<Value> = names
-        .iter()
-        .map(|name| json!({ "name": name, "email": "a@example.com", "phone": "07700 900123" }))
-        .collect();
+/// A guest or a plus one of a `POST` body, with contact details and a tag.
+fn detailed(name: Option<&str>) -> Value {
+    json!({
+        "name": name,
+        "email": "a@example.com",
+        "phone": "07700 900123",
+        "tags": ["secret"],
+    })
+}
+
+/// Add one party and give it back. The first guest brings `plus_ones`.
+async fn add_party_with(
+    app: &TestApp,
+    cookie: &str,
+    tenant: Uuid,
+    names: &[&str],
+    plus_ones: &[Option<&str>],
+) -> Value {
+    let mut guests: Vec<Value> = names.iter().map(|name| detailed(Some(name))).collect();
+    for guest in &mut guests {
+        guest["plus_ones"] = json!([]);
+    }
+    guests[0]["plus_ones"] = plus_ones.iter().map(|name| detailed(*name)).collect();
+    let party = json!({
+        "name": "Secret label",
+        "tags": ["secret"],
+        "address": "1 High Street",
+        "guests": guests,
+    });
     let response = app
         .request(
             Method::POST,
             &format!("/tenants/{tenant}/parties"),
-            Some(json!({ "parties": [{ "address": "1 High Street", "guests": guests }] })),
+            Some(json!({ "parties": [party] })),
             Some(cookie),
         )
         .await;
@@ -233,13 +256,24 @@ async fn add_party(app: &TestApp, cookie: &str, tenant: Uuid, names: &[&str]) ->
     response.body[0].clone()
 }
 
-/// The party as a guest sees it: no contact details and no address.
+/// Add one party with one TBC plus one.
+async fn add_party(app: &TestApp, cookie: &str, tenant: Uuid, names: &[&str]) -> Value {
+    add_party_with(app, cookie, tenant, names, &[None]).await
+}
+
+/// The party as a guest sees it: IDs and names only.
 fn guest_view(party: &Value) -> Value {
+    let names_only = |guest: &Value| json!({ "id": guest["id"], "name": guest["name"] });
     let guests: Vec<Value> = party["guests"]
         .as_array()
         .expect("guests")
         .iter()
-        .map(|guest| json!({ "id": guest["id"], "name": guest["name"] }))
+        .map(|guest| {
+            let mut view = names_only(guest);
+            let plus_ones = guest["plus_ones"].as_array().expect("plus ones");
+            view["plus_ones"] = plus_ones.iter().map(names_only).collect();
+            view
+        })
         .collect();
     json!({ "id": party["id"], "guests": guests })
 }
@@ -315,6 +349,22 @@ async fn lookup_gives_each_party_with_the_name() {
         response.body,
         json!([guest_view(&first), guest_view(&second)])
     );
+}
+
+#[tokio::test]
+async fn lookup_matches_a_named_plus_one_but_not_a_tbc_one() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = site(&app).await;
+    let plus_ones = [Some("Tom Lee"), None];
+    let party = add_party_with(&app, &cookie, tenant, &["Sam Lee"], &plus_ones).await;
+
+    assert_eq!(
+        lookup(&app, "Tom Lee").await.body,
+        json!([guest_view(&party)])
+    );
+    for name in ["TBC", "", "Secret label"] {
+        assert_eq!(lookup(&app, name).await.body, json!([]), "{name:?}");
+    }
 }
 
 #[tokio::test]

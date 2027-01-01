@@ -3,7 +3,7 @@
 //! The guest list holds personal data. Do not write it to a log. The internal port gives
 //! only the IDs and names of one party to a guest. See `identify`.
 
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 
 use axum::{
     Json,
@@ -96,6 +96,24 @@ struct CreatePartiesBody {
 }
 
 #[derive(Deserialize, ToSchema)]
+struct PlusOneInput {
+    /// The ID of a plus one of this host, or null for a new one.
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    id: Option<Uuid>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    email: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    phone: Option<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
 struct GuestInput {
     /// The ID of a guest of this party, or null for a new guest.
     #[serde(deserialize_with = "Option::deserialize")]
@@ -108,10 +126,16 @@ struct GuestInput {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     phone: Option<String>,
+    tags: Vec<String>,
+    plus_ones: Vec<PlusOneInput>,
 }
 
 #[derive(Deserialize, ToSchema)]
 struct UpdatePartyBody {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    name: Option<String>,
+    tags: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     address: Option<String>,
@@ -185,6 +209,12 @@ fn check_contact(
     })
 }
 
+fn check_party_name(name: Option<String>) -> AppResult<Option<String>> {
+    optional(name, |text| {
+        without_nul(validate_text(text, MAX_PARTY_NAME_LEN)?)
+    })
+}
+
 fn check_address(address: Option<String>) -> AppResult<Option<String>> {
     optional(address, |text| {
         without_nul(validate_text(text, MAX_ADDRESS_LEN)?)
@@ -217,6 +247,20 @@ fn guest_model(
         phone: contact.phone,
         tags: contact.tags,
         plus_one_of_guest_id: host,
+    }
+}
+
+/// Give the ID of one guest of a `PUT` body. An ID must be a guest of the party with the
+/// same host, and the body can use it only one time. No ID gives a new ID.
+fn claim(
+    old: &mut HashMap<Uuid, Option<Uuid>>,
+    id: Option<Uuid>,
+    host: Option<Uuid>,
+) -> AppResult<Uuid> {
+    match id {
+        None => Ok(Uuid::now_v7()),
+        Some(id) if old.remove(&id) == Some(host) => Ok(id),
+        Some(_) => Err(AppError::InvalidInput),
     }
 }
 
@@ -299,9 +343,7 @@ async fn create_parties(
                 .map(|guest| guest.plus_ones.len())
                 .sum::<usize>();
         check_guest_count(hosts, all)?;
-        let name = optional(party.name, |text| {
-            without_nul(validate_text(text, MAX_PARTY_NAME_LEN)?)
-        })?;
+        let name = check_party_name(party.name)?;
         let tags = check_tags(party.tags)?;
         let address = check_address(party.address)?;
         // Make the IDs in body order.
@@ -366,7 +408,7 @@ async fn create_parties(
     Ok((StatusCode::CREATED, Json(made)))
 }
 
-/// Replace the address and the guests of a party.
+/// Replace the name, the tags, the address and the guests of a party.
 #[utoipa::path(put, path = "/{tenant_id}/parties/{party_id}", operation_id = "updateParty", tag = "parties",
     params(("tenant_id" = Uuid, Path), ("party_id" = Uuid, Path)), request_body = UpdatePartyBody,
     security(("session" = [])), responses(
@@ -384,17 +426,17 @@ async fn update_party(
     ApiJson(body): ApiJson<UpdatePartyBody>,
 ) -> AppResult<Json<Party>> {
     let party_id: Uuid = party_id.parse().map_err(|_| AppError::NotFound)?;
-    check_guest_count(body.guests.len(), body.guests.len())?;
+    let hosts = body.guests.len();
+    let all = hosts
+        + body
+            .guests
+            .iter()
+            .map(|guest| guest.plus_ones.len())
+            .sum::<usize>();
+    check_guest_count(hosts, all)?;
+    let name = check_party_name(body.name)?;
+    let tags = check_tags(body.tags)?;
     let address = check_address(body.address)?;
-    let checked = body
-        .guests
-        .into_iter()
-        .map(|guest| {
-            let name = Some(check_name(&guest.name)?);
-            let contact = check_contact(name, guest.email, guest.phone, Vec::new())?;
-            Ok((guest.id, contact))
-        })
-        .collect::<AppResult<Vec<_>>>()?;
 
     let txn = state.db.begin().await?;
     // The row lock makes two saves of one party occur one after the other.
@@ -404,68 +446,70 @@ async fn update_party(
         .one(&txn)
         .await?
         .ok_or(AppError::NotFound)?;
-    let mut old: HashSet<Uuid> = guests::Entity::find()
+    // Each guest of the party, with its host.
+    let mut old: HashMap<Uuid, Option<Uuid>> = guests::Entity::find()
         .filter(guests::Column::PartyId.eq(party_id))
         .all(&txn)
         .await?
         .into_iter()
-        .map(|guest| guest.id)
+        .map(|guest| (guest.id, guest.plus_one_of_guest_id))
         .collect();
+
+    let mut rows = Vec::new();
     let mut kept = Vec::new();
     let mut added = Vec::new();
-    for (position, (id, contact)) in checked.into_iter().enumerate() {
-        match id {
-            // `remove` also rejects an ID that the body has two times.
-            Some(id) if old.remove(&id) => {
-                kept.push(guest_model(id, party_id, position, None, contact));
+    for guest in body.guests {
+        let host_name = Some(check_name(&guest.name)?);
+        let contact = check_contact(host_name, guest.email, guest.phone, guest.tags)?;
+        let host_id = claim(&mut old, guest.id, None)?;
+        let row = guest_model(host_id, party_id, rows.len(), None, contact);
+        if guest.id.is_some() {
+            kept.push(row.clone());
+        } else {
+            added.push(row.clone());
+        }
+        rows.push(row);
+        for plus_one in guest.plus_ones {
+            let name = optional(plus_one.name, check_name)?;
+            let contact = check_contact(name, plus_one.email, plus_one.phone, plus_one.tags)?;
+            let id = claim(&mut old, plus_one.id, Some(host_id))?;
+            let row = guest_model(id, party_id, rows.len(), Some(host_id), contact);
+            if plus_one.id.is_some() {
+                kept.push(row.clone());
+            } else {
+                added.push(row.clone());
             }
-            Some(_) => return Err(AppError::InvalidInput),
-            None => added.push(guest_model(
-                Uuid::now_v7(),
-                party_id,
-                position,
-                None,
-                contact,
-            )),
+            rows.push(row);
         }
     }
     // The IDs that stay in `old` are not in the body.
     if !old.is_empty() {
         guests::Entity::delete_many()
-            .filter(guests::Column::Id.is_in(old))
+            .filter(guests::Column::Id.is_in(old.into_keys()))
             .exec(&txn)
             .await?;
     }
-    for row in &kept {
-        row.clone()
-            .into_active_model()
-            .reset_all()
-            .update(&txn)
-            .await?;
+    for row in kept {
+        row.into_active_model().reset_all().update(&txn).await?;
     }
     if !added.is_empty() {
-        guests::Entity::insert_many(
-            added
-                .iter()
-                .cloned()
-                .map(IntoActiveModel::into_active_model),
-        )
-        .exec(&txn)
-        .await?;
+        guests::Entity::insert_many(added.into_iter().map(IntoActiveModel::into_active_model))
+            .exec(&txn)
+            .await?;
     }
     let invite_token = party.invite_token.clone();
     let mut active = party.into_active_model();
+    active.name = Set(name.clone());
+    active.tags = Set(tags.clone());
     active.address = Set(address.clone());
     active.updated_at = Set(Utc::now().fixed_offset());
     active.update(&txn).await?;
     txn.commit().await?;
 
-    let mut rows: Vec<_> = kept.into_iter().chain(added).collect();
-    rows.sort_by_key(|row| row.position);
     Ok(Json(Party {
         id: party_id,
-        name: None,
-        tags: Vec::new(),
+        name,
+        tags,
         address,
         invite_token,
         guests: Guest::nest(rows),

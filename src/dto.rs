@@ -7,7 +7,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::{guests, sites::SecurityLevel, tenants};
+use crate::entities::{guests, sites::SecurityLevel, tenants, wedding_events};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -156,6 +156,40 @@ impl Guest {
                 plus_ones: by_host.remove(&row.id).unwrap_or_default(),
             })
             .collect()
+    }
+}
+
+/// One event of a wedding, with the guests that the couple invites to it.
+#[derive(Serialize, ToSchema)]
+pub struct WeddingEvent {
+    pub id: Uuid,
+    pub name: String,
+    /// The calendar day of the event. It has no time zone.
+    #[schema(required = true)]
+    pub date: Option<NaiveDate>,
+    /// `HH:MM`, the local time of the place.
+    #[schema(required = true)]
+    pub start_time: Option<String>,
+    #[schema(required = true)]
+    pub place: Option<String>,
+    #[schema(required = true)]
+    pub note: Option<String>,
+    pub guest_ids: Vec<Uuid>,
+}
+
+impl WeddingEvent {
+    pub fn new(model: wedding_events::Model, guest_ids: Vec<Uuid>) -> Self {
+        Self {
+            id: model.id,
+            name: model.name,
+            date: model.date,
+            start_time: model
+                .start_time
+                .map(|time| time.format("%H:%M").to_string()),
+            place: model.place,
+            note: model.note,
+            guest_ids,
+        }
     }
 }
 

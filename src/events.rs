@@ -12,7 +12,7 @@ use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
-    sea_query::{LockType, OnConflict},
+    sea_query::{LockType, OnConflict, Query},
 };
 use serde::Deserialize;
 use utoipa::ToSchema;
@@ -123,7 +123,8 @@ impl EventBody {
     }
 }
 
-/// Find an event of the tenant and lock its row.
+/// Find an event of the tenant and lock its row. The lock permits the foreign key check
+/// of a new invite, so a party save does not wait for it.
 async fn lock_event(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
@@ -132,7 +133,7 @@ async fn lock_event(
     let event_id: Uuid = event_id.parse().map_err(|_| AppError::NotFound)?;
     wedding_events::Entity::find_by_id(event_id)
         .filter(wedding_events::Column::TenantId.eq(tenant_id))
-        .lock(LockType::Update)
+        .lock(LockType::NoKeyUpdate)
         .one(db)
         .await?
         .ok_or(AppError::NotFound)
@@ -333,12 +334,27 @@ async fn update_event_invites(
     let txn = state.db.begin().await?;
     let event = lock_event(&txn, member.tenant.id, &event_id).await?;
     for ids in add.chunks(IDS_PER_STATEMENT) {
-        // The lock stops a delete of a guest before the commit.
+        // A party save locks the party before its guests. Lock in the same order, or
+        // the two saves can stop each other. The lock also stops a delete of a guest
+        // before the commit.
+        // A subquery, so the lock takes only the party rows.
+        let mut of_the_guests = Query::select();
+        of_the_guests
+            .column(guests::Column::PartyId)
+            .from(guests::Entity)
+            .and_where(guests::Column::Id.is_in(ids.iter().copied()));
+        parties::Entity::find()
+            .filter(parties::Column::TenantId.eq(member.tenant.id))
+            .filter(parties::Column::Id.in_subquery(of_the_guests))
+            .order_by_asc(parties::Column::Id)
+            .lock(LockType::Share)
+            .all(&txn)
+            .await?;
+        // Read the guests after the lock, so a party save cannot change them.
         let found = guests::Entity::find()
             .inner_join(parties::Entity)
             .filter(parties::Column::TenantId.eq(member.tenant.id))
             .filter(guests::Column::Id.is_in(ids.iter().copied()))
-            .lock(LockType::Share)
             .all(&txn)
             .await?
             .len();
@@ -373,7 +389,8 @@ async fn update_event_invites(
     Ok(Json(WeddingEvent::new(event, ids)))
 }
 
-/// Give a new plus one each invite of its host.
+/// Give a new plus one each invite of its host. The lock skips an event that a member
+/// deletes at the same time.
 pub async fn copy_invites(
     db: &impl ConnectionTrait,
     host_id: Uuid,
@@ -382,7 +399,10 @@ pub async fn copy_invites(
     db.execute_raw(Statement::from_sql_and_values(
         db.get_database_backend(),
         "INSERT INTO event_invites (event_id, guest_id) \
-         SELECT event_id, $1 FROM event_invites WHERE guest_id = $2",
+         SELECT e.id, $1 FROM event_invites i \
+         JOIN wedding_events e ON e.id = i.event_id \
+         WHERE i.guest_id = $2 \
+         FOR KEY SHARE OF e",
         [plus_one_id.into(), host_id.into()],
     ))
     .await?;

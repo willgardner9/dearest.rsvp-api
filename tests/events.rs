@@ -1,7 +1,10 @@
 mod common;
 
+use std::time::Duration;
+
 use axum::http::{Method, StatusCode};
 use common::{TestApp, TestResponse};
+use sea_orm::{ConnectionTrait, DatabaseTransaction, DbErr, TransactionTrait};
 use serde_json::{Value, json};
 use uuid::Uuid;
 
@@ -465,4 +468,90 @@ async fn a_removed_guest_or_party_loses_its_invites() {
         .await;
 
     assert_eq!(invited(&app, &cookie, tenant, &id).await, [john]);
+}
+
+// The next tests hold the locks of a second save in a transaction of their own. The
+// wait gives the request time to stop at a lock.
+const REACH_THE_LOCK: Duration = Duration::from_millis(500);
+
+/// Lock one party, as a party save does first.
+async fn lock_party(app: &TestApp, party_id: &str) -> DatabaseTransaction {
+    let txn = app.db.begin().await.expect("begin");
+    run(
+        &txn,
+        &format!("SELECT 1 FROM parties WHERE id = '{party_id}' FOR UPDATE"),
+    )
+    .await
+    .expect("lock the party");
+    txn
+}
+
+async fn run(txn: &DatabaseTransaction, sql: &str) -> Result<(), DbErr> {
+    txn.execute_unprepared(sql).await.map(|_| ())
+}
+
+/// Lock the party, start an invite of its guest, then run `sql` in the transaction of
+/// the party save. Both saves must succeed.
+async fn invite_during_a_party_save(sql: impl FnOnce(&str, &str) -> String) {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+    let txn = lock_party(&app, text(&party["id"])).await;
+    let statement = sql(john, &id);
+    let add = [john];
+
+    let (response, ()) = tokio::join!(invite(&app, &cookie, tenant, &id, &add, &[]), async {
+        tokio::time::sleep(REACH_THE_LOCK).await;
+        run(&txn, &statement)
+            .await
+            .expect("the party save continues");
+        txn.commit().await.expect("commit");
+    });
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["guest_ids"], json!([john]));
+}
+
+#[tokio::test]
+async fn an_invite_and_a_guest_change_do_not_deadlock() {
+    invite_during_a_party_save(|guest, _| {
+        format!("UPDATE guests SET name = name WHERE id = '{guest}'")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn an_invite_and_a_plus_one_copy_do_not_deadlock() {
+    // The foreign key of a new invite takes this lock on the event.
+    invite_during_a_party_save(|_, event| {
+        format!("SELECT 1 FROM wedding_events WHERE id = '{event}' FOR KEY SHARE")
+    })
+    .await;
+}
+
+#[tokio::test]
+async fn a_party_save_continues_when_a_member_deletes_an_event() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let party = add_party(&app, &cookie, tenant, &["John"]).await;
+    let john = text(&party["guests"][0]["id"]);
+    let id = new_event(&app, &cookie, tenant).await;
+    invite(&app, &cookie, tenant, &id, &[john], &[]).await;
+    let txn = app.db.begin().await.expect("begin");
+    run(
+        &txn,
+        &format!("DELETE FROM wedding_events WHERE id = '{id}'"),
+    )
+    .await
+    .expect("delete");
+
+    let guests = json!([guest(Some(john), "John", json!([plus_one(None)]))]);
+    let (saved, ()) = tokio::join!(save_party(&app, &cookie, tenant, &party, guests), async {
+        tokio::time::sleep(REACH_THE_LOCK).await;
+        txn.commit().await.expect("commit");
+    });
+
+    assert_eq!(saved["guests"][0]["plus_ones"].as_array().unwrap().len(), 1);
 }

@@ -37,7 +37,10 @@ const MAX_PARTIES_PER_REQUEST: usize = 500;
 const MAX_GUESTS_PER_PARTY: usize = 50;
 const MAX_PHONE_LEN: usize = 40;
 const MAX_ADDRESS_LEN: usize = 500;
-/// Postgres accepts 65,535 values in one statement. A guest has 6 values.
+const MAX_PARTY_NAME_LEN: usize = 100;
+const MAX_TAG_LEN: usize = 40;
+const MAX_TAGS: usize = 10;
+/// Postgres accepts 65,535 values in one statement. A guest has 8 values.
 const GUESTS_PER_INSERT: usize = 1_000;
 
 pub fn tenant_routes() -> OpenApiRouter<AppState> {
@@ -49,6 +52,20 @@ pub fn tenant_routes() -> OpenApiRouter<AppState> {
 // Serde reads an `Option` field that is not in the body as `None`. `deserialize_with`
 // makes a missing field an error, so a client cannot remove a value by accident.
 #[derive(Deserialize, ToSchema)]
+struct NewPlusOne {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    name: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    email: Option<String>,
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    phone: Option<String>,
+    tags: Vec<String>,
+}
+
+#[derive(Deserialize, ToSchema)]
 struct NewGuest {
     name: String,
     #[serde(deserialize_with = "Option::deserialize")]
@@ -57,10 +74,16 @@ struct NewGuest {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     phone: Option<String>,
+    tags: Vec<String>,
+    plus_ones: Vec<NewPlusOne>,
 }
 
 #[derive(Deserialize, ToSchema)]
 struct NewParty {
+    #[serde(deserialize_with = "Option::deserialize")]
+    #[schema(required = true)]
+    name: Option<String>,
+    tags: Vec<String>,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     address: Option<String>,
@@ -95,11 +118,12 @@ struct UpdatePartyBody {
     guests: Vec<GuestInput>,
 }
 
-/// The checked fields of one guest.
+/// The checked fields of one guest. A plus one can have no name.
 struct Contact {
-    name: String,
+    name: Option<String>,
     email: Option<String>,
     phone: Option<String>,
+    tags: Vec<String>,
 }
 
 /// Give `None` for no text and for blank text. Else check the text with `check`.
@@ -122,13 +146,42 @@ fn without_nul(text: String) -> AppResult<String> {
     }
 }
 
-fn check_contact(name: &str, email: Option<String>, phone: Option<String>) -> AppResult<Contact> {
+fn check_name(name: &str) -> AppResult<String> {
+    without_nul(validate_name(name)?)
+}
+
+/// Give the tags in small letters, without a duplicate.
+fn check_tags(tags: Vec<String>) -> AppResult<Vec<String>> {
+    let mut checked: Vec<String> = Vec::new();
+    for tag in tags {
+        let tag = tag.trim().to_lowercase();
+        let has_mark = tag.contains(|c: char| c.is_whitespace() || c == ',' || c == '#');
+        if tag.is_empty() || has_mark || tag.chars().count() > MAX_TAG_LEN {
+            return Err(AppError::InvalidInput);
+        }
+        if !checked.contains(&tag) {
+            checked.push(without_nul(tag)?);
+        }
+        if checked.len() > MAX_TAGS {
+            return Err(AppError::InvalidInput);
+        }
+    }
+    Ok(checked)
+}
+
+fn check_contact(
+    name: Option<String>,
+    email: Option<String>,
+    phone: Option<String>,
+    tags: Vec<String>,
+) -> AppResult<Contact> {
     Ok(Contact {
-        name: without_nul(validate_name(name)?)?,
+        name,
         email: optional(email, normalize_email)?,
         phone: optional(phone, |text| {
             without_nul(validate_text(text, MAX_PHONE_LEN)?)
         })?,
+        tags: check_tags(tags)?,
     })
 }
 
@@ -138,15 +191,22 @@ fn check_address(address: Option<String>) -> AppResult<Option<String>> {
     })
 }
 
-fn check_guest_count(count: usize) -> AppResult<()> {
-    if count == 0 || count > MAX_GUESTS_PER_PARTY {
+/// `hosts` are the guests that are not a plus one. `all` also counts each plus one.
+fn check_guest_count(hosts: usize, all: usize) -> AppResult<()> {
+    if hosts == 0 || all > MAX_GUESTS_PER_PARTY {
         Err(AppError::InvalidInput)
     } else {
         Ok(())
     }
 }
 
-fn guest_model(id: Uuid, party_id: Uuid, position: usize, contact: Contact) -> guests::Model {
+fn guest_model(
+    id: Uuid,
+    party_id: Uuid,
+    position: usize,
+    host: Option<Uuid>,
+    contact: Contact,
+) -> guests::Model {
     guests::Model {
         id,
         party_id,
@@ -155,6 +215,8 @@ fn guest_model(id: Uuid, party_id: Uuid, position: usize, contact: Contact) -> g
         name: contact.name,
         email: contact.email,
         phone: contact.phone,
+        tags: contact.tags,
+        plus_one_of_guest_id: host,
     }
 }
 
@@ -167,9 +229,9 @@ async fn load_parties(db: &DatabaseConnection, tenant_id: Uuid) -> AppResult<Vec
         .order_by_asc(guests::Column::Position)
         .all(db)
         .await?;
-    let mut by_party: HashMap<Uuid, Vec<Guest>> = HashMap::new();
+    let mut by_party: HashMap<Uuid, Vec<guests::Model>> = HashMap::new();
     for row in guest_rows {
-        by_party.entry(row.party_id).or_default().push(row.into());
+        by_party.entry(row.party_id).or_default().push(row);
     }
     // A UUID v7 grows with time, so the ID gives the order.
     let party_rows = parties::Entity::find()
@@ -181,9 +243,11 @@ async fn load_parties(db: &DatabaseConnection, tenant_id: Uuid) -> AppResult<Vec
         .into_iter()
         .map(|row| Party {
             id: row.id,
+            name: row.name,
+            tags: row.tags,
             address: row.address,
             invite_token: row.invite_token,
-            guests: by_party.remove(&row.id).unwrap_or_default(),
+            guests: Guest::nest(by_party.remove(&row.id).unwrap_or_default()),
         })
         .collect())
 }
@@ -227,22 +291,54 @@ async fn create_parties(
     let mut guest_rows = Vec::new();
     let mut made = Vec::new();
     for party in body.parties {
-        check_guest_count(party.guests.len())?;
+        let hosts = party.guests.len();
+        let all = hosts
+            + party
+                .guests
+                .iter()
+                .map(|guest| guest.plus_ones.len())
+                .sum::<usize>();
+        check_guest_count(hosts, all)?;
+        let name = optional(party.name, |text| {
+            without_nul(validate_text(text, MAX_PARTY_NAME_LEN)?)
+        })?;
+        let tags = check_tags(party.tags)?;
         let address = check_address(party.address)?;
         // Make the IDs in body order.
         let party_id = Uuid::now_v7();
         let invite_token = new_invite_link_token();
+        // A host comes before its plus ones. The database needs the host first.
         let mut members = Vec::new();
-        for (position, guest) in party.guests.into_iter().enumerate() {
-            let contact = check_contact(&guest.name, guest.email, guest.phone)?;
-            let row = guest_model(Uuid::now_v7(), party_id, position, contact);
-            members.push(Guest::from(row.clone()));
-            guest_rows.push(row.into_active_model());
+        for guest in party.guests {
+            let host_id = Uuid::now_v7();
+            let host_name = Some(check_name(&guest.name)?);
+            let contact = check_contact(host_name, guest.email, guest.phone, guest.tags)?;
+            members.push(guest_model(host_id, party_id, members.len(), None, contact));
+            for plus_one in guest.plus_ones {
+                let name = optional(plus_one.name, check_name)?;
+                let contact = check_contact(name, plus_one.email, plus_one.phone, plus_one.tags)?;
+                let id = Uuid::now_v7();
+                members.push(guest_model(
+                    id,
+                    party_id,
+                    members.len(),
+                    Some(host_id),
+                    contact,
+                ));
+            }
         }
+        guest_rows.extend(
+            members
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        );
         party_rows.push(
             parties::Model {
                 id: party_id,
                 tenant_id: member.tenant.id,
+                name: name.clone(),
+                tags: tags.clone(),
                 address: address.clone(),
                 invite_token: invite_token.clone(),
                 created_at: now,
@@ -252,9 +348,11 @@ async fn create_parties(
         );
         made.push(Party {
             id: party_id,
+            name,
+            tags,
             address,
             invite_token,
-            guests: members,
+            guests: Guest::nest(members),
         });
     }
     let txn = state.db.begin().await?;
@@ -286,13 +384,14 @@ async fn update_party(
     ApiJson(body): ApiJson<UpdatePartyBody>,
 ) -> AppResult<Json<Party>> {
     let party_id: Uuid = party_id.parse().map_err(|_| AppError::NotFound)?;
-    check_guest_count(body.guests.len())?;
+    check_guest_count(body.guests.len(), body.guests.len())?;
     let address = check_address(body.address)?;
     let checked = body
         .guests
         .into_iter()
         .map(|guest| {
-            let contact = check_contact(&guest.name, guest.email, guest.phone)?;
+            let name = Some(check_name(&guest.name)?);
+            let contact = check_contact(name, guest.email, guest.phone, Vec::new())?;
             Ok((guest.id, contact))
         })
         .collect::<AppResult<Vec<_>>>()?;
@@ -318,10 +417,16 @@ async fn update_party(
         match id {
             // `remove` also rejects an ID that the body has two times.
             Some(id) if old.remove(&id) => {
-                kept.push(guest_model(id, party_id, position, contact));
+                kept.push(guest_model(id, party_id, position, None, contact));
             }
             Some(_) => return Err(AppError::InvalidInput),
-            None => added.push(guest_model(Uuid::now_v7(), party_id, position, contact)),
+            None => added.push(guest_model(
+                Uuid::now_v7(),
+                party_id,
+                position,
+                None,
+                contact,
+            )),
         }
     }
     // The IDs that stay in `old` are not in the body.
@@ -359,9 +464,11 @@ async fn update_party(
     rows.sort_by_key(|row| row.position);
     Ok(Json(Party {
         id: party_id,
+        name: None,
+        tags: Vec::new(),
         address,
         invite_token,
-        guests: rows.into_iter().map(Guest::from).collect(),
+        guests: Guest::nest(rows),
     }))
 }
 

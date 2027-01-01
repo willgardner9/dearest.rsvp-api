@@ -63,7 +63,12 @@ pub async fn by_name(
         .all(db)
         .await?
         .into_iter()
-        .filter(|guest| fold(&guest.name) == wanted)
+        .filter(|guest| {
+            guest
+                .name
+                .as_deref()
+                .is_some_and(|name| fold(name) == wanted)
+        })
         .map(|guest| guest.party_id)
         .collect();
     load(db, ids.into_iter().collect()).await
@@ -88,10 +93,9 @@ async fn load(db: &DatabaseConnection, ids: Vec<Uuid>) -> AppResult<Vec<GuestPar
         let id = first.party_id;
         let mut members = Vec::new();
         while let Some(row) = rows.next_if(|row| row.party_id == id) {
-            members.push(PartyGuest {
-                id: row.id,
-                name: row.name,
-            });
+            if let Some(name) = row.name {
+                members.push(PartyGuest { id: row.id, name });
+            }
         }
         found.push(GuestParty {
             id,

@@ -9,6 +9,9 @@ pub struct Model {
     pub id: Uuid,
     pub tenant_id: Uuid,
     #[sea_orm(column_type = "Text", nullable)]
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    #[sea_orm(column_type = "Text", nullable)]
     pub address: Option<String>,
     #[sea_orm(column_type = "Text", unique)]
     pub invite_token: String,

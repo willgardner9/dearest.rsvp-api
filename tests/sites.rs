@@ -4,6 +4,7 @@ use axum::http::{Method, StatusCode};
 use chrono::{DateTime, FixedOffset};
 use common::{TestApp, TestResponse};
 use dearest::entities::sites::{self, SecurityLevel};
+use sea_orm::ConnectionTrait;
 use sea_orm::{EntityTrait, PaginatorTrait};
 use serde_json::{Value, json};
 use uuid::Uuid;
@@ -613,4 +614,15 @@ async fn first_save_can_set_the_password() {
     let site = row(&app, tenant).await.expect("a row");
     assert_eq!(site.security_level, SecurityLevel::Password);
     assert_eq!(site.password.as_deref(), Some("x"));
+}
+
+#[tokio::test]
+async fn the_database_rejects_the_level_pin() {
+    let app = TestApp::spawn().await;
+    saved_site(&app).await;
+    let result = app
+        .db
+        .execute_unprepared("UPDATE sites SET security_level = 'pin'")
+        .await;
+    assert!(result.is_err());
 }

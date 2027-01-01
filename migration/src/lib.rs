@@ -4,6 +4,7 @@ mod m20261114_000001_create_auth_tables;
 mod m20261127_000001_create_sites_table;
 mod m20261229_000001_add_wedding_date;
 mod m20261229_000002_create_guest_tables;
+mod m20270101_000001_add_guest_invite_links;
 
 pub struct Migrator;
 
@@ -15,6 +16,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20261127_000001_create_sites_table::Migration),
             Box::new(m20261229_000001_add_wedding_date::Migration),
             Box::new(m20261229_000002_create_guest_tables::Migration),
+            Box::new(m20270101_000001_add_guest_invite_links::Migration),
         ]
     }
 }

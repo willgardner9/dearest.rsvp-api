@@ -6,11 +6,11 @@
 use axum::{
     Json, Router,
     extract::{Path, State},
-    routing::get,
+    routing::{get, post},
 };
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use sea_orm::{ColumnTrait, EntityTrait, QueryFilter};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use tower_http::trace::TraceLayer;
 
@@ -21,12 +21,17 @@ use crate::{
         tenants,
     },
     error::{AppError, AppResult},
+    identify::{self, GuestParty},
+    json::ApiJson,
 };
+use uuid::Uuid;
 
 /// Build the router of the internal port. It has no session layer and no CORS layer.
 pub fn app(state: AppState) -> Router {
     Router::new()
         .route("/internal/sites/{slug}", get(published_site))
+        .route("/internal/sites/{slug}/invites/{token}", get(party_by_link))
+        .route("/internal/sites/{slug}/party-lookup", post(party_by_name))
         .with_state(state)
         .layer(TraceLayer::new_for_http().make_span_with(crate::request_span))
 }
@@ -68,4 +73,40 @@ async fn published_site(
         name: tenant.name,
         wedding_date: tenant.wedding_date,
     }))
+}
+
+/// The tenant of a published site. An unpublished site has no guests yet.
+async fn published_tenant(state: &AppState, slug: String) -> AppResult<Uuid> {
+    sites::Entity::find()
+        .filter(sites::Column::Slug.eq(slug))
+        .filter(sites::Column::Published.is_not_null())
+        .one(&state.db)
+        .await?
+        .map(|site| site.tenant_id)
+        .ok_or(AppError::NotFound)
+}
+
+async fn party_by_link(
+    State(state): State<AppState>,
+    Path((slug, token)): Path<(String, String)>,
+) -> AppResult<Json<GuestParty>> {
+    let tenant_id = published_tenant(&state, slug).await?;
+    let party = identify::by_invite_token(&state.db, tenant_id, &token).await?;
+    Ok(Json(party))
+}
+
+#[derive(Deserialize)]
+struct PartyLookupBody {
+    name: String,
+}
+
+/// A `POST`, so that a name is never in a URL.
+async fn party_by_name(
+    State(state): State<AppState>,
+    Path(slug): Path<String>,
+    ApiJson(body): ApiJson<PartyLookupBody>,
+) -> AppResult<Json<Vec<GuestParty>>> {
+    let tenant_id = published_tenant(&state, slug).await?;
+    let found = identify::by_name(&state.db, tenant_id, &body.name).await?;
+    Ok(Json(found))
 }

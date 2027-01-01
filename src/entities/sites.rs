@@ -15,8 +15,6 @@ pub enum SecurityLevel {
     Open,
     #[sea_orm(string_value = "password")]
     Password,
-    #[sea_orm(string_value = "pin")]
-    Pin,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, DeriveEntityModel, Serialize)]

@@ -109,13 +109,28 @@ for example `dearest.rsvp/to/alex-and-sam`.
 
 ## Site security
 
-The couple picks one security level for the wedding website and RSVP.
+The couple picks one access level for the wedding website.
 
-| Level | How it works | What it proves |
-| --- | --- | --- |
-| Open | Anyone can find the site, find a party and RSVP. Not recommended. | Nothing |
-| Password | One shared password opens the site. Anyone with the password can find a party and RSVP. | The person is invited |
-| PIN | Each party gets its own PIN. The PIN identifies the party. | The person is invited, and the person is who they say they are |
+| Level | How it works |
+| --- | --- |
+| Open | Anyone with the address can see the site. |
+| Password | One shared password opens the site. |
+
+A personal invite link also opens the site, with no password.
+
+## Guest identification
+
+RSVP must know the party of the guest. There are two ways.
+
+| Way | How it works |
+| --- | --- |
+| Personal invite link | Each party has its own link. The couple puts it in the message to that party. |
+| Name search | A guest without a link types their full name on the website. |
+
+This is for convenience. It is not proof of who the guest is. A later way of
+identification can be added, and RSVP does not change.
+
+See the [guest identification design](../superpowers/specs/2027-01-01-guest-identification-design.md).
 
 ## Auth for each step
 
@@ -123,14 +138,15 @@ The couple picks one security level for the wedding website and RSVP.
 | --- | --- | --- |
 | Contact collection | Yes, a form | None. Anyone can submit. The couple sorts submissions into the guest list. |
 | Save the dates | No | None |
-| RSVP | Yes | The security level of the wedding. RSVP needs authentication and authorization. |
+| RSVP | Yes | A personal invite link, or the website access level and a name search. |
 
 ```mermaid
 flowchart TD
-    guest([Guest opens RSVP]) --> level{Site security}
-    level -->|Open| find[Find party]
-    level -->|Password| pw[Enter shared password] --> find
-    level -->|PIN| pin[Enter party PIN] --> party[Party is known]
-    find --> reply[RSVP for each event]
-    party --> reply
+    guest([Guest opens the website]) --> link{Personal link?}
+    link -->|Yes| party[Party is known]
+    link -->|No| level{Website access}
+    level -->|Password| pw[Enter shared password] --> find[Type full name]
+    level -->|Open| find
+    find --> party
+    party --> reply[RSVP for each event]
 ```

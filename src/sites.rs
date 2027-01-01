@@ -186,7 +186,6 @@ async fn get_site(
 struct SiteSettingsBody {
     /// The first save must have it.
     slug: Option<String>,
-    /// The API does not accept `pin`.
     security_level: Option<SecurityLevel>,
     password: Option<String>,
 }
@@ -215,9 +214,6 @@ async fn update_site_settings(
         .as_deref()
         .map(normalize_password)
         .transpose()?;
-    if body.security_level == Some(SecurityLevel::Pin) {
-        return Err(AppError::InvalidInput);
-    }
     let txn = state.db.begin().await?;
     // The lock makes the saves of one tenant run one after the other. Without it, two
     // first saves can reject each other, with a unique violation or with a deadlock.

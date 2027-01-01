@@ -14,6 +14,16 @@ pub fn new_token() -> (String, Vec<u8>) {
     (plain, hash)
 }
 
+/// Make the token of a personal invite link: 16 characters. The database stores it as it
+/// is, because a member copies the link.
+pub fn new_invite_link_token() -> String {
+    let mut bytes = [0u8; 12];
+    SysRng
+        .try_fill_bytes(&mut bytes)
+        .expect("the OS random source works");
+    URL_SAFE_NO_PAD.encode(bytes)
+}
+
 pub fn hash_token(token: &str) -> Vec<u8> {
     Sha256::digest(token.as_bytes()).to_vec()
 }

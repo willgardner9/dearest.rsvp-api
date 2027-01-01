@@ -90,6 +90,8 @@ pub struct Party {
     pub id: Uuid,
     #[schema(required = true)]
     pub address: Option<String>,
+    /// The token of the personal invite link of this party.
+    pub invite_token: String,
     pub guests: Vec<Guest>,
 }
 

@@ -26,6 +26,14 @@ pub struct GuestParty {
 struct PartyGuest {
     id: Uuid,
     name: String,
+    plus_ones: Vec<PartyPlusOne>,
+}
+
+#[derive(Serialize)]
+struct PartyPlusOne {
+    id: Uuid,
+    /// `null` until the name is known.
+    name: Option<String>,
 }
 
 /// The party of a personal invite link.
@@ -63,7 +71,12 @@ pub async fn by_name(
         .all(db)
         .await?
         .into_iter()
-        .filter(|guest| fold(&guest.name) == wanted)
+        .filter(|guest| {
+            guest
+                .name
+                .as_deref()
+                .is_some_and(|name| fold(name) == wanted)
+        })
         .map(|guest| guest.party_id)
         .collect();
     load(db, ids.into_iter().collect()).await
@@ -86,12 +99,25 @@ async fn load(db: &DatabaseConnection, ids: Vec<Uuid>) -> AppResult<Vec<GuestPar
     let mut found = Vec::new();
     while let Some(first) = rows.peek() {
         let id = first.party_id;
-        let mut members = Vec::new();
+        let mut members: Vec<PartyGuest> = Vec::new();
         while let Some(row) = rows.next_if(|row| row.party_id == id) {
-            members.push(PartyGuest {
-                id: row.id,
-                name: row.name,
-            });
+            match row.plus_one_of_guest_id {
+                // A host has a lower position than its plus ones, so it is here already.
+                Some(host) => {
+                    if let Some(guest) = members.iter_mut().find(|guest| guest.id == host) {
+                        guest.plus_ones.push(PartyPlusOne {
+                            id: row.id,
+                            name: row.name,
+                        });
+                    }
+                }
+                None => members.push(PartyGuest {
+                    id: row.id,
+                    // The database gives a name to each guest that is not a plus one.
+                    name: row.name.unwrap_or_default(),
+                    plus_ones: Vec::new(),
+                }),
+            }
         }
         found.push(GuestParty {
             id,

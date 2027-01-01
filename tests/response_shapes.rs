@@ -475,9 +475,13 @@ async fn party_body_has_party_shape() {
         .request(
             Method::POST,
             &format!("/tenants/{tenant}/parties"),
-            Some(json!({ "parties": [{ "address": null, "guests": [
-                { "name": "John", "email": "john@x.com", "phone": null },
-            ] }] })),
+            Some(
+                json!({ "parties": [{ "name": null, "tags": [], "address": null, "guests": [
+                { "name": "John", "email": "john@x.com", "phone": null, "tags": [], "plus_ones": [
+                    { "name": null, "email": null, "phone": null, "tags": [] },
+                ] },
+            ] }] }),
+            ),
             Some(&cookie),
         )
         .await;
@@ -485,15 +489,23 @@ async fn party_body_has_party_shape() {
     let mut body = response.body;
     redact_id(&mut body, "/0/id");
     redact_id(&mut body, "/0/guests/0/id");
+    redact_id(&mut body, "/0/guests/0/plus_ones/0/id");
     assert!(body[0]["invite_token"].is_string());
     body[0]["invite_token"] = json!("<token>");
     assert_eq!(
         body,
         json!([{
             "id": "<id>",
+            "name": null,
+            "tags": [],
             "address": null,
             "invite_token": "<token>",
-            "guests": [{ "id": "<id>", "name": "John", "email": "john@x.com", "phone": null }],
+            "guests": [{
+                "id": "<id>", "name": "John", "email": "john@x.com", "phone": null, "tags": [],
+                "plus_ones": [
+                    { "id": "<id>", "name": null, "email": null, "phone": null, "tags": [] },
+                ],
+            }],
         }])
     );
 }

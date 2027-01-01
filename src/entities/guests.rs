@@ -10,12 +10,16 @@ pub struct Model {
     pub party_id: Uuid,
     /// The place of the guest in the party. The first guest has 0.
     pub position: i32,
-    #[sea_orm(column_type = "Text")]
-    pub name: String,
+    /// `None` only for a plus one whose name is not known.
+    #[sea_orm(column_type = "Text", nullable)]
+    pub name: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub email: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]
     pub phone: Option<String>,
+    pub tags: Vec<String>,
+    /// The host of a plus one. `None` for a guest of the party itself.
+    pub plus_one_of_guest_id: Option<Uuid>,
 }
 
 #[derive(Copy, Clone, Debug, EnumIter, DeriveRelation)]

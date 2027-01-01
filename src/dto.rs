@@ -1,5 +1,7 @@
 //! The JSON bodies that handlers return.
 
+use std::collections::HashMap;
+
 use chrono::{DateTime, FixedOffset, NaiveDate};
 use serde::Serialize;
 use utoipa::ToSchema;
@@ -89,6 +91,9 @@ pub struct AcceptedInvite {
 pub struct Party {
     pub id: Uuid,
     #[schema(required = true)]
+    pub name: Option<String>,
+    pub tags: Vec<String>,
+    #[schema(required = true)]
     pub address: Option<String>,
     /// The token of the personal invite link of this party.
     pub invite_token: String,
@@ -103,16 +108,54 @@ pub struct Guest {
     pub email: Option<String>,
     #[schema(required = true)]
     pub phone: Option<String>,
+    pub tags: Vec<String>,
+    pub plus_ones: Vec<PlusOne>,
 }
 
-impl From<guests::Model> for Guest {
-    fn from(model: guests::Model) -> Self {
-        Self {
-            id: model.id,
-            name: model.name,
-            email: model.email,
-            phone: model.phone,
+/// A person that a guest brings.
+#[derive(Serialize, ToSchema)]
+pub struct PlusOne {
+    pub id: Uuid,
+    /// `null` until the name is known.
+    #[schema(required = true)]
+    pub name: Option<String>,
+    #[schema(required = true)]
+    pub email: Option<String>,
+    #[schema(required = true)]
+    pub phone: Option<String>,
+    pub tags: Vec<String>,
+}
+
+impl Guest {
+    /// Put each plus one below its host. `rows` are the guests of one party, in order.
+    pub fn nest(rows: Vec<guests::Model>) -> Vec<Self> {
+        let (plus_ones, hosts): (Vec<_>, Vec<_>) = rows
+            .into_iter()
+            .partition(|row| row.plus_one_of_guest_id.is_some());
+        let mut by_host: HashMap<Uuid, Vec<PlusOne>> = HashMap::new();
+        for row in plus_ones {
+            if let Some(host) = row.plus_one_of_guest_id {
+                by_host.entry(host).or_default().push(PlusOne {
+                    id: row.id,
+                    name: row.name,
+                    email: row.email,
+                    phone: row.phone,
+                    tags: row.tags,
+                });
+            }
         }
+        hosts
+            .into_iter()
+            .map(|row| Self {
+                id: row.id,
+                // The database gives a name to each guest that is not a plus one.
+                name: row.name.unwrap_or_default(),
+                email: row.email,
+                phone: row.phone,
+                tags: row.tags,
+                plus_ones: by_host.remove(&row.id).unwrap_or_default(),
+            })
+            .collect()
     }
 }
 

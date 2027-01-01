@@ -37,12 +37,20 @@ async fn delete(app: &TestApp, cookie: &str, tenant: Uuid, party: &str) -> TestR
 }
 
 fn guest(name: &str) -> Value {
-    json!({ "name": name, "email": null, "phone": null })
+    json!({ "name": name, "email": null, "phone": null, "tags": [], "plus_ones": [] })
+}
+
+fn plus_one(name: Option<&str>) -> Value {
+    json!({ "name": name, "email": null, "phone": null, "tags": [] })
 }
 
 fn party(names: &[&str]) -> Value {
     let guests: Vec<Value> = names.iter().map(|name| guest(name)).collect();
-    json!({ "address": null, "guests": guests })
+    party_of(guests)
+}
+
+fn party_of(guests: Vec<Value>) -> Value {
+    json!({ "name": null, "tags": [], "address": null, "guests": guests })
 }
 
 /// The guest names of each party.
@@ -134,9 +142,9 @@ async fn create_cleans_the_fields() {
         &app,
         &cookie,
         tenant,
-        json!([{ "address": "  ", "guests": [
-            { "name": " John ", "email": " John@X.com ", "phone": " 07700 900123 " },
-            { "name": "Amy", "email": " ", "phone": "" },
+        json!([{ "name": null, "tags": [], "address": "  ", "guests": [
+            { "name": " John ", "email": " John@X.com ", "phone": " 07700 900123 ", "tags": [], "plus_ones": [] },
+            { "name": "Amy", "email": " ", "phone": "", "tags": [], "plus_ones": [] },
         ] }]),
     )
     .await;
@@ -169,7 +177,8 @@ async fn create_is_all_or_nothing() {
 async fn create_rejects_bad_input() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
-    let one = |guest: Value| json!([{ "address": null, "guests": [guest] }]);
+    let one =
+        |guest: Value| json!([{ "name": null, "tags": [], "address": null, "guests": [guest] }]);
     let cases = [
         ("no parties", json!([])),
         ("501 parties", Value::Array(vec![party(&["A"]); 501])),
@@ -178,17 +187,24 @@ async fn create_rejects_bad_input() {
         ("long name", json!([party(&[&"a".repeat(101)])])),
         (
             "bad email",
-            one(json!({ "name": "A", "email": "john", "phone": null })),
+            one(
+                json!({ "name": "A", "email": "john", "phone": null, "tags": [], "plus_ones": [] }),
+            ),
         ),
         (
             "long phone",
-            one(json!({ "name": "A", "email": null, "phone": "1".repeat(41) })),
+            one(
+                json!({ "name": "A", "email": null, "phone": "1".repeat(41), "tags": [], "plus_ones": [] }),
+            ),
         ),
         (
             "long address",
-            json!([{ "address": "a".repeat(501), "guests": [guest("A")] }]),
+            json!([{ "name": null, "tags": [], "address": "a".repeat(501), "guests": [guest("A")] }]),
         ),
-        ("no email field", one(json!({ "name": "A", "phone": null }))),
+        (
+            "no email field",
+            one(json!({ "name": "A", "phone": null, "tags": [], "plus_ones": [] })),
+        ),
     ];
     for (label, parties) in cases {
         let response = create(&app, &cookie, tenant, parties).await;
@@ -214,9 +230,9 @@ async fn update_keeps_guest_ids() {
     let made = create(&app, &cookie, tenant, json!([party(&["John", "Amanda"])])).await;
     let party_id = text(&made.body[0]["id"]);
     let amanda = text(&made.body[0]["guests"][1]["id"]);
-    let body = json!({ "address": "1 High Street\nLeeds", "guests": [
-        { "id": amanda, "name": "Amanda Smith", "email": null, "phone": null },
-        { "id": null, "name": "Zoe", "email": null, "phone": null },
+    let body = json!({ "name": null, "tags": [], "address": "1 High Street\nLeeds", "guests": [
+        { "id": amanda, "name": "Amanda Smith", "email": null, "phone": null, "tags": [], "plus_ones": [] },
+        { "id": null, "name": "Zoe", "email": null, "phone": null, "tags": [], "plus_ones": [] },
     ] });
     let response = update(&app, &cookie, tenant, party_id, body).await;
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
@@ -247,13 +263,13 @@ async fn update_rejects_a_wrong_guest_id() {
     let john = text(&made.body[0]["guests"][0]["id"]);
     let bob = text(&made.body[1]["guests"][0]["id"]);
     let unknown = Uuid::now_v7().to_string();
-    let with = |id: &str| json!({ "id": id, "name": "X", "email": null, "phone": null });
+    let with = |id: &str| json!({ "id": id, "name": "X", "email": null, "phone": null, "tags": [], "plus_ones": [] });
     for (label, guests) in [
         ("other party", vec![with(bob)]),
         ("unknown", vec![with(&unknown)]),
         ("twice", vec![with(john), with(john)]),
     ] {
-        let body = json!({ "address": null, "guests": guests });
+        let body = json!({ "name": null, "tags": [], "address": null, "guests": guests });
         let response = update(&app, &cookie, tenant, party_id, body).await;
         assert_invalid(&response, label);
     }
@@ -265,7 +281,7 @@ async fn update_needs_a_guest() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
     let made = create(&app, &cookie, tenant, json!([party(&["John"])])).await;
-    let body = json!({ "address": null, "guests": [] });
+    let body = json!({ "name": null, "tags": [], "address": null, "guests": [] });
     let response = update(&app, &cookie, tenant, text(&made.body[0]["id"]), body).await;
     assert_invalid(&response, "no guests");
     assert_eq!(list(&app, &cookie, tenant).await.body, made.body);
@@ -290,8 +306,8 @@ async fn non_member_gets_404_on_party_routes() {
     let made = create(&app, &cookie, tenant, json!([party(&["John"])])).await;
     let party_id = text(&made.body[0]["id"]);
     let other = app.verified_user("eve@example.com").await;
-    let body = json!({ "address": null, "guests": [
-        { "id": null, "name": "Eve", "email": null, "phone": null },
+    let body = json!({ "name": null, "tags": [], "address": null, "guests": [
+        { "id": null, "name": "Eve", "email": null, "phone": null, "tags": [], "plus_ones": [] },
     ] });
     for response in [
         list(&app, &other, tenant).await,
@@ -311,8 +327,8 @@ async fn a_party_of_a_different_wedding_gives_404() {
     let second = app.create_tenant(&cookie, "Kim & Jo").await;
     let made = create(&app, &cookie, first, json!([party(&["John"])])).await;
     let party_id = text(&made.body[0]["id"]);
-    let body = json!({ "address": null, "guests": [
-        { "id": null, "name": "Eve", "email": null, "phone": null },
+    let body = json!({ "name": null, "tags": [], "address": null, "guests": [
+        { "id": null, "name": "Eve", "email": null, "phone": null, "tags": [], "plus_ones": [] },
     ] });
     assert_not_found(&update(&app, &cookie, second, party_id, body).await);
     assert_not_found(&delete(&app, &cookie, second, party_id).await);
@@ -357,8 +373,8 @@ async fn update_keeps_the_invite_token() {
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
     let made = create(&app, &cookie, tenant, json!([party(&["John"])])).await;
     let token = text(&made.body[0]["invite_token"]);
-    let body = json!({ "address": null, "guests": [
-        { "id": null, "name": "Zoe", "email": null, "phone": null },
+    let body = json!({ "name": null, "tags": [], "address": null, "guests": [
+        { "id": null, "name": "Zoe", "email": null, "phone": null, "tags": [], "plus_ones": [] },
     ] });
     let response = update(&app, &cookie, tenant, text(&made.body[0]["id"]), body).await;
     assert_eq!(response.body["invite_token"], token);
@@ -368,7 +384,7 @@ async fn update_keeps_the_invite_token() {
 async fn the_migration_gives_a_token_to_each_old_party() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
-    Migrator::down(&app.db, Some(1)).await.expect("down");
+    Migrator::down(&app.db, Some(2)).await.expect("down");
     app.db
         .execute_unprepared(&format!(
             "INSERT INTO parties (id, tenant_id) VALUES \
@@ -384,4 +400,183 @@ async fn the_migration_gives_a_token_to_each_old_party() {
     let second = text(&body[1]["invite_token"]);
     assert_eq!(first.len(), 16);
     assert_ne!(first, second);
+}
+
+#[tokio::test]
+async fn create_saves_names_tags_and_plus_ones() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let mut john = guest("John");
+    john["plus_ones"] = json!([plus_one(None), plus_one(Some("Tom"))]);
+    let mut smiths = party_of(vec![john, guest("Amanda")]);
+    smiths["name"] = json!(" The Smiths ");
+    smiths["tags"] = json!(["Family", "family"]);
+
+    let made = create(&app, &cookie, tenant, json!([smiths])).await;
+
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    let body = list(&app, &cookie, tenant).await.body;
+    assert_eq!(body, made.body);
+    assert_eq!(body[0]["name"], "The Smiths");
+    assert_eq!(body[0]["tags"], json!(["family"]));
+    assert_eq!(names(&body), [vec!["John", "Amanda"]]);
+    assert_eq!(body[0]["guests"][0]["plus_ones"][0]["name"], Value::Null);
+    assert_eq!(body[0]["guests"][0]["plus_ones"][1]["name"], "Tom");
+    assert_eq!(body[0]["guests"][1]["plus_ones"], json!([]));
+    assert_eq!(count(&app, "guests").await, 4);
+}
+
+#[tokio::test]
+async fn create_rejects_bad_tags_names_and_counts() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let with = |field: &str, value: Value| {
+        let mut body = party(&["A"]);
+        body[field] = value;
+        body
+    };
+    let eleven: Vec<String> = (0..11).map(|n| format!("t{n}")).collect();
+    let mut crowd = guest("A");
+    crowd["plus_ones"] = Value::Array(vec![plus_one(None); 50]);
+    let mut no_name = guest("A");
+    no_name["name"] = Value::Null;
+    let mut no_plus_ones = guest("A");
+    no_plus_ones
+        .as_object_mut()
+        .expect("a guest")
+        .remove("plus_ones");
+    let mut no_tags = guest("A");
+    no_tags.as_object_mut().expect("a guest").remove("tags");
+    let cases = [
+        ("empty tag", with("tags", json!([""]))),
+        ("tag with a space", with("tags", json!(["a b"]))),
+        ("tag with a comma", with("tags", json!(["a,b"]))),
+        ("tag with a hash", with("tags", json!(["#a"]))),
+        ("long tag", with("tags", json!(["a".repeat(41)]))),
+        ("11 tags", with("tags", json!(eleven))),
+        ("long party name", with("name", json!("a".repeat(101)))),
+        ("host without a name", party_of(vec![no_name])),
+        ("51 with plus ones", party_of(vec![crowd])),
+        ("no plus_ones field", party_of(vec![no_plus_ones])),
+        ("no tags field", party_of(vec![no_tags])),
+    ];
+    for (label, body) in cases {
+        let response = create(&app, &cookie, tenant, json!([body])).await;
+        assert_invalid(&response, label);
+    }
+    assert_eq!(list(&app, &cookie, tenant).await.body, json!([]));
+}
+
+/// A guest or a plus one of a saved party, as a `PUT` body.
+fn saved(id: &Value, name: Option<&str>, plus_ones: Option<Vec<Value>>) -> Value {
+    let mut body = json!({ "id": id, "name": name, "email": null, "phone": null, "tags": [] });
+    if let Some(plus_ones) = plus_ones {
+        body["plus_ones"] = Value::Array(plus_ones);
+    }
+    body
+}
+
+fn edit_of(guests: Vec<Value>) -> Value {
+    json!({ "name": null, "tags": [], "address": null, "guests": guests })
+}
+
+/// John with this many TBC plus ones, and Amanda.
+async fn john_and_amanda(app: &TestApp, cookie: &str, tenant: Uuid, extra: usize) -> Value {
+    let mut john = guest("John");
+    john["plus_ones"] = Value::Array(vec![plus_one(None); extra]);
+    let body = json!([party_of(vec![john, guest("Amanda")])]);
+    let made = create(app, cookie, tenant, body).await;
+    assert_eq!(made.status, StatusCode::CREATED, "{:?}", made.body);
+    made.body[0].clone()
+}
+
+#[tokio::test]
+async fn update_keeps_the_ids_of_plus_ones() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = john_and_amanda(&app, &cookie, tenant, 1).await;
+    let john = &made["guests"][0]["id"];
+    let tbc = &made["guests"][0]["plus_ones"][0]["id"];
+    let amanda = &made["guests"][1]["id"];
+    let mut body = edit_of(vec![
+        saved(
+            john,
+            Some("John"),
+            Some(vec![
+                saved(tbc, Some("Tom"), None),
+                saved(&Value::Null, None, None),
+            ]),
+        ),
+        saved(amanda, Some("Amanda"), Some(vec![])),
+    ]);
+    body["name"] = json!("The Smiths");
+    body["tags"] = json!(["Family"]);
+
+    let response = update(&app, &cookie, tenant, text(&made["id"]), body).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["name"], "The Smiths");
+    assert_eq!(response.body["tags"], json!(["family"]));
+    let plus_ones = &response.body["guests"][0]["plus_ones"];
+    assert_eq!(plus_ones[0]["id"], *tbc);
+    assert_eq!(plus_ones[0]["name"], "Tom");
+    assert_eq!(plus_ones.as_array().expect("plus ones").len(), 2);
+    assert_eq!(
+        list(&app, &cookie, tenant).await.body,
+        json!([response.body])
+    );
+    assert_eq!(count(&app, "guests").await, 4);
+}
+
+#[tokio::test]
+async fn update_without_a_host_removes_its_plus_ones() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = john_and_amanda(&app, &cookie, tenant, 2).await;
+    let amanda = &made["guests"][1]["id"];
+    let body = edit_of(vec![saved(amanda, Some("Amanda"), Some(vec![]))]);
+
+    let response = update(&app, &cookie, tenant, text(&made["id"]), body).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(count(&app, "guests").await, 1);
+}
+
+#[tokio::test]
+async fn update_rejects_a_plus_one_in_a_wrong_place() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = john_and_amanda(&app, &cookie, tenant, 1).await;
+    let john = &made["guests"][0]["id"];
+    let tbc = &made["guests"][0]["plus_ones"][0]["id"];
+    let amanda = &made["guests"][1]["id"];
+    let one = |id: &Value| saved(id, None, None);
+    let host = |id: &Value, name: &str, plus_ones| saved(id, Some(name), Some(plus_ones));
+    let cases = [
+        (
+            "under a different host",
+            vec![
+                host(john, "John", vec![]),
+                host(amanda, "Amanda", vec![one(tbc)]),
+            ],
+        ),
+        ("as a host", vec![host(tbc, "Tom", vec![])]),
+        (
+            "a host as a plus one",
+            vec![host(john, "John", vec![one(amanda)])],
+        ),
+        (
+            "two times",
+            vec![host(john, "John", vec![one(tbc), one(tbc)])],
+        ),
+        (
+            "under a new host",
+            vec![host(&Value::Null, "Zoe", vec![one(tbc)])],
+        ),
+    ];
+    for (label, guests) in cases {
+        let response = update(&app, &cookie, tenant, text(&made["id"]), edit_of(guests)).await;
+        assert_invalid(&response, label);
+    }
+    assert_eq!(list(&app, &cookie, tenant).await.body, json!([made]));
 }

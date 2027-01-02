@@ -83,6 +83,20 @@ async fn party_guests(db: &impl ConnectionTrait, party_id: Uuid) -> AppResult<Ve
         .await?)
 }
 
+/// The invites of some guests, as pairs of an event and a guest.
+async fn invite_pairs(
+    db: &impl ConnectionTrait,
+    guest_ids: impl IntoIterator<Item = Uuid>,
+) -> AppResult<HashSet<(Uuid, Uuid)>> {
+    Ok(event_invites::Entity::find()
+        .filter(event_invites::Column::GuestId.is_in(guest_ids))
+        .all(db)
+        .await?
+        .into_iter()
+        .map(|invite| (invite.event_id, invite.guest_id))
+        .collect())
+}
+
 /// The events of a party and the replies to them.
 pub async fn load(
     db: &impl ConnectionTrait,
@@ -96,13 +110,7 @@ pub async fn load(
         .ok_or(AppError::NotFound)?;
     let members = party_guests(db, party_id).await?;
     let ids: Vec<Uuid> = members.iter().map(|guest| guest.id).collect();
-    let invites: HashSet<(Uuid, Uuid)> = event_invites::Entity::find()
-        .filter(event_invites::Column::GuestId.is_in(ids.iter().copied()))
-        .all(db)
-        .await?
-        .into_iter()
-        .map(|invite| (invite.event_id, invite.guest_id))
-        .collect();
+    let invites = invite_pairs(db, ids.iter().copied()).await?;
     let replies: HashMap<(Uuid, Uuid), bool> = rsvps::Entity::find()
         .filter(rsvps::Column::GuestId.is_in(ids))
         .all(db)
@@ -214,13 +222,7 @@ pub async fn save(
         .ok_or(AppError::NotFound)?;
 
     let members = party_guests(&txn, party_id).await?;
-    let invites: HashSet<(Uuid, Uuid)> = event_invites::Entity::find()
-        .filter(event_invites::Column::GuestId.is_in(members.iter().map(|guest| guest.id)))
-        .all(&txn)
-        .await?
-        .into_iter()
-        .map(|invite| (invite.event_id, invite.guest_id))
-        .collect();
+    let invites = invite_pairs(&txn, members.iter().map(|guest| guest.id)).await?;
     let plus_ones: HashSet<Uuid> = members
         .iter()
         .filter(|guest| guest.plus_one_of_guest_id.is_some())

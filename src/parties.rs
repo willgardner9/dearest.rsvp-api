@@ -30,6 +30,7 @@ use crate::{
     dto::{Guest, Party},
     entities::{guests, parties},
     error::{AppError, AppResult, ErrorBody},
+    events,
     json::ApiJson,
 };
 
@@ -493,9 +494,20 @@ async fn update_party(
         row.into_active_model().reset_all().update(&txn).await?;
     }
     if !added.is_empty() {
-        guests::Entity::insert_many(added.into_iter().map(IntoActiveModel::into_active_model))
-            .exec(&txn)
-            .await?;
+        guests::Entity::insert_many(
+            added
+                .iter()
+                .cloned()
+                .map(IntoActiveModel::into_active_model),
+        )
+        .exec(&txn)
+        .await?;
+    }
+    // A new plus one gets the invites of its host. A new guest gets none.
+    for row in &added {
+        if let Some(host_id) = row.plus_one_of_guest_id {
+            events::copy_invites(&txn, host_id, row.id).await?;
+        }
     }
     let invite_token = party.invite_token.clone();
     let mut active = party.into_active_model();

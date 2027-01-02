@@ -3,6 +3,7 @@
 pub mod prelude;
 
 pub mod email_tokens;
+pub mod event_invites;
 pub mod guests;
 pub mod invites;
 pub mod parties;
@@ -11,3 +12,4 @@ pub mod sites;
 pub mod tenants;
 pub mod user_tenant_memberships;
 pub mod users;
+pub mod wedding_events;

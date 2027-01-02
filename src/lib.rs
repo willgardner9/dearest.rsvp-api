@@ -12,6 +12,7 @@ pub mod invites;
 pub mod json;
 pub mod openapi;
 pub mod parties;
+pub mod questions;
 pub mod rate_limit;
 pub mod rsvps;
 pub mod sites;

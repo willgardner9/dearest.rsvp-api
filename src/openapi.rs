@@ -8,8 +8,8 @@ use utoipa::{
 use utoipa_axum::{router::OpenApiRouter, routes};
 
 use crate::{
-    AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, events, invites, parties, rsvps,
-    sites, tenants,
+    AppState, auth, auth::session::COOKIE_NAME, error::ErrorBody, events, invites, parties,
+    questions, rsvps, sites, tenants,
 };
 
 #[derive(OpenApi)]
@@ -40,6 +40,7 @@ pub fn router() -> OpenApiRouter<AppState> {
                 .merge(events::tenant_routes())
                 .merge(invites::tenant_routes())
                 .merge(parties::tenant_routes())
+                .merge(questions::tenant_routes())
                 .merge(rsvps::tenant_routes())
                 .merge(sites::tenant_routes()),
         )
@@ -144,6 +145,7 @@ mod tests {
             ("DELETE", "/tenants/{tenant_id}/events/{event_id}"),
             ("POST", "/tenants/{tenant_id}/events/{event_id}/invites"),
             ("GET", "/tenants/{tenant_id}/events/{event_id}/replies"),
+            ("PUT", "/tenants/{tenant_id}/events/{event_id}/questions"),
         ]
         .into_iter()
         .map(|(method, path)| (method.to_owned(), path.to_owned()))
@@ -206,6 +208,7 @@ mod tests {
             "deleteEvent",
             "updateEventInvites",
             "listReplies",
+            "saveEventQuestions",
         ];
         expected.sort();
         assert_eq!(ids, expected);

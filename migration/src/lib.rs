@@ -9,6 +9,7 @@ mod m20270101_000002_add_party_names_and_plus_ones;
 mod m20270101_000003_create_event_tables;
 mod m20270102_000001_add_event_time_zone;
 mod m20270102_000002_create_rsvps_table;
+mod m20270103_000001_create_question_tables;
 
 pub struct Migrator;
 
@@ -25,6 +26,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000003_create_event_tables::Migration),
             Box::new(m20270102_000001_add_event_time_zone::Migration),
             Box::new(m20270102_000002_create_rsvps_table::Migration),
+            Box::new(m20270103_000001_create_question_tables::Migration),
         ]
     }
 }

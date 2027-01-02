@@ -85,6 +85,7 @@ async fn create_gives_the_event() {
     let mut expected = body;
     expected["id"] = response.body["id"].clone();
     expected["guest_ids"] = json!([]);
+    expected["questions"] = json!([]);
     assert_eq!(response.body, expected);
     assert_eq!(list(&app, &cookie, tenant).await.body, json!([expected]));
 }

@@ -2,7 +2,10 @@
 //! A member reads the replies of one event.
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use axum::http::{Method, StatusCode};
 use common::{TestApp, TestResponse};
@@ -99,6 +102,16 @@ impl Wedding {
             .await;
     }
 
+    /// Replace the questions of an event and give them as the API returns them.
+    async fn questions(&self, event: &str, questions: Value) -> Value {
+        let path = format!("/events/{event}/questions");
+        let body = json!({ "questions": questions });
+        let saved = self
+            .member(Method::PUT, &path, Some(body), StatusCode::OK)
+            .await;
+        saved["questions"].clone()
+    }
+
     async fn get(&self, party: &str) -> TestResponse {
         self.app.internal_get(&rsvp_path(party)).await
     }
@@ -108,12 +121,16 @@ impl Wedding {
     }
 
     async fn reply_count(&self) -> i64 {
-        let sql = "SELECT count(*) AS n FROM rsvps".to_owned();
+        self.count("rsvps").await
+    }
+
+    async fn count(&self, table: &str) -> i64 {
+        let sql = format!("SELECT count(*) AS n FROM {table}");
         self.app
             .db
             .query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
             .await
-            .expect("count the replies")
+            .expect("count the rows")
             .expect("a row")
             .try_get("", "n")
             .expect("a count")
@@ -141,7 +158,33 @@ fn rsvp_path(party: &str) -> String {
 }
 
 fn reply(event: &str, guest: &str, attending: bool) -> Value {
-    json!({ "event_id": event, "guest_id": guest, "attending": attending })
+    json!({ "event_id": event, "guest_id": guest, "attending": attending, "answers": {} })
+}
+
+/// The reply of a guest who comes, with an answer to each question of `answers`.
+fn coming(event: &str, guest: &str, answers: &[(&str, &str)]) -> Value {
+    let mut reply = reply(event, guest, true);
+    for (question, value) in answers {
+        reply["answers"][*question] = json!(value);
+    }
+    reply
+}
+
+fn written(label: &str, required: bool) -> Value {
+    json!({ "id": null, "kind": "text", "label": label, "required": required, "options": [] })
+}
+
+fn choice(label: &str, required: bool, options: &[&str]) -> Value {
+    let options: Vec<Value> = options
+        .iter()
+        .map(|label| json!({ "id": null, "label": label }))
+        .collect();
+    json!({ "id": null, "kind": "choice", "label": label, "required": required,
+        "options": options })
+}
+
+fn problem(event: &str, guest: &str, question: &str, code: &str) -> Value {
+    json!({ "event_id": event, "guest_id": guest, "question_id": question, "code": code })
 }
 
 fn replies(replies: Value) -> Value {
@@ -152,8 +195,8 @@ fn names(plus_one_names: Value) -> Value {
     json!({ "replies": [], "plus_one_names": plus_one_names })
 }
 
-/// The reply of one guest to one event in a response.
-fn attending(response: &TestResponse, event: &str, guest: &str) -> Value {
+/// One guest of one event in a response.
+fn person<'a>(response: &'a TestResponse, event: &str, guest: &str) -> &'a Value {
     assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
     let events = response.body["events"].as_array().expect("events");
     let found = events
@@ -161,11 +204,31 @@ fn attending(response: &TestResponse, event: &str, guest: &str) -> Value {
         .find(|item| item["id"] == event)
         .expect("the event");
     let people = found["people"].as_array().expect("people");
-    let person = people
+    people
         .iter()
         .find(|item| item["guest_id"] == guest)
-        .expect("the person");
-    person["attending"].clone()
+        .expect("the person")
+}
+
+fn attending(response: &TestResponse, event: &str, guest: &str) -> Value {
+    person(response, event, guest)["attending"].clone()
+}
+
+fn answers(response: &TestResponse, event: &str, guest: &str) -> Value {
+    person(response, event, guest)["answers"].clone()
+}
+
+fn assert_problems(response: &TestResponse, problems: Value) {
+    assert_eq!(
+        response.status,
+        StatusCode::BAD_REQUEST,
+        "{:?}",
+        response.body
+    );
+    assert_eq!(
+        response.body,
+        json!({ "error": "invalid_reply", "problems": problems })
+    );
 }
 
 fn assert_error(response: &TestResponse, status: StatusCode, code: &str) {
@@ -193,7 +256,7 @@ async fn the_party_gets_only_its_events() {
     assert_eq!(
         events[0]["people"],
         json!([{ "guest_id": s.john, "name": "John Smith", "plus_one_of": null,
-            "attending": null }])
+            "attending": null, "answers": {} }])
     );
 }
 
@@ -217,14 +280,14 @@ async fn events_and_people_have_their_order() {
     assert_eq!(
         events[0],
         json!({ "id": early, "name": "Golf", "date": "2027-06-13", "start_time": "10:00",
-            "time_zone": "Europe/London", "place": null, "note": null,
+            "time_zone": "Europe/London", "place": null, "note": null, "questions": [],
             "people": [
                 { "guest_id": s.john, "name": "John Smith", "plus_one_of": null,
-                    "attending": null },
+                    "attending": null, "answers": {} },
                 { "guest_id": s.extra, "name": null, "plus_one_of": "John Smith",
-                    "attending": null },
+                    "attending": null, "answers": {} },
                 { "guest_id": s.priya, "name": "Priya Patel", "plus_one_of": null,
-                    "attending": null },
+                    "attending": null, "answers": {} },
             ] })
     );
 }
@@ -473,7 +536,8 @@ async fn a_member_lists_the_replies() {
     chrono::DateTime::parse_from_rfc3339(updated_at).expect("RFC 3339");
     assert_eq!(
         listed,
-        json!([{ "guest_id": s.john, "attending": false, "updated_at": updated_at }])
+        json!([{ "guest_id": s.john, "attending": false, "updated_at": updated_at,
+            "answers": {} }])
     );
 }
 
@@ -531,6 +595,374 @@ async fn replies_need_a_session() {
     assert_error(&response, StatusCode::UNAUTHORIZED, "unauthenticated");
 }
 
+#[tokio::test]
+async fn the_party_gets_the_questions_of_its_events() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let saved = w
+        .questions(
+            &golf,
+            json!([
+                choice("Meal", true, &["Beef", "Fish"]),
+                written("Song", false)
+            ]),
+        )
+        .await;
+
+    let response = w.get(&s.party).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["events"][0]["questions"], saved);
+    assert_eq!(answers(&response, &golf, &s.john), json!({}));
+}
+
+#[tokio::test]
+async fn answers_are_saved_and_replaced() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([written("Song", false), written("Allergies", false)]),
+        )
+        .await;
+    let (song, food) = (id(&q[0]), id(&q[1]));
+
+    let body = replies(json!([
+        coming(&golf, &s.john, &[(&song, " Jolene "), (&food, "Nuts")]),
+        coming(&golf, &s.priya, &[(&song, "Africa")]),
+    ]));
+    let saved = w.put(&s.party, body).await;
+
+    assert_eq!(
+        answers(&saved, &golf, &s.john),
+        json!({ &song: "Jolene", &food: "Nuts" })
+    );
+
+    let body = replies(json!([coming(&golf, &s.john, &[(&food, "Fish")])]));
+    w.put(&s.party, body).await;
+
+    let after = w.get(&s.party).await;
+    assert_eq!(answers(&after, &golf, &s.john), json!({ &food: "Fish" }));
+    // A pair that is not in the body keeps its answers.
+    assert_eq!(answers(&after, &golf, &s.priya), json!({ &song: "Africa" }));
+}
+
+#[tokio::test]
+async fn a_blank_answer_is_no_answer() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([
+                written("Song", false),
+                choice("Meal", false, &["Beef", "Fish"])
+            ]),
+        )
+        .await;
+
+    let body = replies(json!([coming(
+        &golf,
+        &s.john,
+        &[(&id(&q[0]), "  "), (&id(&q[1]), "")]
+    )]));
+    let saved = w.put(&s.party, body).await;
+
+    assert_eq!(answers(&saved, &golf, &s.john), json!({}));
+    assert_eq!(w.count("rsvp_answers").await, 0);
+}
+
+#[tokio::test]
+async fn a_save_gives_each_problem() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([written("Song", true), written("Allergies", false)]),
+        )
+        .await;
+    let (song, food) = (id(&q[0]), id(&q[1]));
+
+    // The limit counts characters, not bytes.
+    let long = "é".repeat(501);
+    let body = replies(json!([
+        coming(&golf, &s.priya, &[(&food, &long), (&song, &long)]),
+        coming(&golf, &s.john, &[(&song, " ")]),
+    ]));
+    let response = w.put(&s.party, body).await;
+
+    // The order of the body, then the order of the questions.
+    assert_problems(
+        &response,
+        json!([
+            problem(&golf, &s.priya, &song, "too_long"),
+            problem(&golf, &s.priya, &food, "too_long"),
+            problem(&golf, &s.john, &song, "required"),
+        ]),
+    );
+    assert_eq!(w.reply_count().await, 0);
+
+    let longest = "é".repeat(500);
+    let body = replies(json!([coming(&golf, &s.priya, &[(&song, &longest)])]));
+    let saved = w.put(&s.party, body).await;
+    assert_eq!(answers(&saved, &golf, &s.priya), json!({ &song: longest }));
+}
+
+#[tokio::test]
+async fn an_unknown_option_is_a_problem() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([
+                choice("Meal", true, &["Beef", "Fish"]),
+                choice("Wine", false, &["Red", "White"])
+            ]),
+        )
+        .await;
+    let meal = id(&q[0]);
+    let other_option = id(&q[1]["options"][0]);
+    let unknown = Uuid::now_v7().to_string();
+
+    for value in ["Beef", &unknown, &other_option] {
+        let body = replies(json!([coming(&golf, &s.john, &[(&meal, value)])]));
+        let response = w.put(&s.party, body).await;
+
+        assert_problems(
+            &response,
+            json!([problem(&golf, &s.john, &meal, "unknown_option")]),
+        );
+    }
+    assert_eq!(w.reply_count().await, 0);
+}
+
+#[tokio::test]
+async fn an_option_in_a_different_form_is_saved_in_the_stored_form() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([choice("Meal", false, &["Beef", "Fish", "Veg"])]),
+        )
+        .await;
+    let meal = id(&q[0]);
+    let beef = id(&q[0]["options"][0]);
+
+    let upper = format!(" {} ", beef.to_uppercase());
+    let body = replies(json!([coming(&golf, &s.john, &[(&meal, &upper)])]));
+    let saved = w.put(&s.party, body).await;
+    assert_eq!(answers(&saved, &golf, &s.john), json!({ &meal: beef }));
+
+    let mut changed = q[0].clone();
+    changed["options"] = json!([q[0]["options"][1], q[0]["options"][2]]);
+    w.questions(&golf, json!([changed])).await;
+
+    assert_eq!(w.count("rsvp_answers").await, 0);
+}
+
+#[tokio::test]
+async fn not_coming_needs_no_answers() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w.questions(&golf, json!([written("Song", true)])).await;
+    let song = id(&q[0]);
+    let body = replies(json!([coming(&golf, &s.john, &[(&song, "Jolene")])]));
+    let saved = w.put(&s.party, body).await;
+    assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+
+    // No answer, then answers that are bad for a guest who comes.
+    let long = "a".repeat(501);
+    let unknown = Uuid::now_v7().to_string();
+    for sent in [
+        json!({}),
+        json!({ &song: long }),
+        json!({ &song: "a\0b" }),
+        json!({ &unknown: "Jolene" }),
+    ] {
+        let mut body = reply(&golf, &s.john, false);
+        body["answers"] = sent;
+        let saved = w.put(&s.party, replies(json!([body]))).await;
+
+        assert_eq!(attending(&saved, &golf, &s.john), false);
+        assert_eq!(answers(&saved, &golf, &s.john), json!({}));
+        assert_eq!(w.count("rsvp_answers").await, 0);
+    }
+}
+
+#[tokio::test]
+async fn an_answer_to_an_unknown_question_is_409() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+    let dinner = w.event("Dinner", None, &[&s.john]).await;
+    w.questions(&golf, json!([written("Song", true)])).await;
+    let q = w.questions(&dinner, json!([written("Meal", false)])).await;
+    let other = id(&q[0]);
+    let unknown = Uuid::now_v7().to_string();
+
+    for question in [&unknown, &other] {
+        // The `409` comes before the problem of the first reply.
+        let body = replies(json!([
+            coming(&golf, &s.priya, &[]),
+            coming(&golf, &s.john, &[(question, "Jolene")]),
+        ]));
+        assert_changed(&w.put(&s.party, body).await);
+    }
+    assert_eq!(w.reply_count().await, 0);
+}
+
+#[tokio::test]
+async fn answers_must_be_in_each_reply_and_have_no_nul() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w.questions(&golf, json!([written("Song", false)])).await;
+    let song = id(&q[0]);
+
+    for body in [
+        json!({ "event_id": golf, "guest_id": s.john, "attending": true }),
+        coming(&golf, &s.john, &[(&song, "a\0b")]),
+        coming(&golf, &s.john, &[("nothing", "Jolene")]),
+    ] {
+        let response = w.put(&s.party, replies(json!([body]))).await;
+        assert_error(&response, StatusCode::BAD_REQUEST, "invalid_input");
+    }
+    assert_eq!(w.reply_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_new_required_question_keeps_old_replies() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let body = replies(json!([reply(&golf, &s.john, true)]));
+    w.put(&s.party, body.clone()).await;
+
+    let q = w.questions(&golf, json!([written("Song", true)])).await;
+
+    assert_eq!(attending(&w.get(&s.party).await, &golf, &s.john), true);
+    assert_problems(
+        &w.put(&s.party, body).await,
+        json!([problem(&golf, &s.john, &id(&q[0]), "required")]),
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_question_deletes_its_answers() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([written("Song", false), written("Allergies", false)]),
+        )
+        .await;
+    let (song, food) = (id(&q[0]), id(&q[1]));
+    let body = replies(json!([coming(
+        &golf,
+        &s.john,
+        &[(&song, "Jolene"), (&food, "Nuts")]
+    )]));
+    w.put(&s.party, body).await;
+
+    w.questions(&golf, json!([q[1]])).await;
+
+    let after = w.get(&s.party).await;
+    assert_eq!(answers(&after, &golf, &s.john), json!({ &food: "Nuts" }));
+    assert_eq!(w.count("rsvp_answers").await, 1);
+}
+
+#[tokio::test]
+async fn a_deleted_option_deletes_its_answers() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([choice("Meal", true, &["Beef", "Fish", "Veg"])]),
+        )
+        .await;
+    let meal = id(&q[0]);
+    let beef = id(&q[0]["options"][0]);
+    let body = replies(json!([coming(&golf, &s.john, &[(&meal, &beef)])]));
+    w.put(&s.party, body).await;
+
+    let mut changed = q[0].clone();
+    changed["options"] = json!([q[0]["options"][1], q[0]["options"][2]]);
+    w.questions(&golf, json!([changed])).await;
+
+    let after = w.get(&s.party).await;
+    assert_eq!(attending(&after, &golf, &s.john), true);
+    assert_eq!(answers(&after, &golf, &s.john), json!({}));
+}
+
+#[tokio::test]
+async fn a_new_option_text_keeps_the_answer() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(&golf, json!([choice("Meal", false, &["Beef", "Fish"])]))
+        .await;
+    let meal = id(&q[0]);
+    let beef = id(&q[0]["options"][0]);
+    let body = replies(json!([coming(&golf, &s.john, &[(&meal, &beef)])]));
+    w.put(&s.party, body).await;
+
+    let mut changed = q[0].clone();
+    changed["options"][0]["label"] = json!("Steak");
+    w.questions(&golf, json!([changed])).await;
+
+    let after = w.get(&s.party).await;
+    assert_eq!(answers(&after, &golf, &s.john), json!({ &meal: beef }));
+}
+
+#[tokio::test]
+async fn a_member_sees_the_answers() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+    let dinner = w.event("Dinner", None, &[&s.john]).await;
+    let q = w.questions(&golf, json!([written("Song", false)])).await;
+    let song = id(&q[0]);
+    let q = w.questions(&dinner, json!([written("Meal", false)])).await;
+    let body = replies(json!([
+        coming(&golf, &s.john, &[(&song, "Jolene")]),
+        coming(&golf, &s.priya, &[]),
+        coming(&dinner, &s.john, &[(&id(&q[0]), "Fish")]),
+    ]));
+    w.put(&s.party, body).await;
+
+    let path = replies_path(&golf);
+    let listed = w.member(Method::GET, &path, None, StatusCode::OK).await;
+
+    let listed = listed.as_array().expect("replies");
+    let found: Vec<(&Value, &Value)> = listed
+        .iter()
+        .map(|item| (&item["guest_id"], &item["answers"]))
+        .collect();
+    let mut expected = [
+        (json!(s.john), json!({ &song: "Jolene" })),
+        (json!(s.priya), json!({})),
+    ];
+    expected.sort_by_key(|(guest, _)| guest.to_string());
+    let expected: Vec<(&Value, &Value)> = expected.iter().map(|(g, a)| (g, a)).collect();
+    assert_eq!(found, expected);
+}
+
 // The next tests hold the locks of a second save in a transaction of their own. The
 // wait gives the request time to stop at a lock.
 const REACH_THE_LOCK: Duration = Duration::from_millis(500);
@@ -579,4 +1011,49 @@ async fn a_reply_and_an_invite_save_do_not_deadlock() {
         |party, _| format!("SELECT 1 FROM parties WHERE id = '{party}' FOR SHARE"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_question_save_waits_for_a_reply_save() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([choice("Meal", true, &["Beef", "Fish", "Veg"])]),
+        )
+        .await;
+    let body = replies(json!([coming(
+        &golf,
+        &s.john,
+        &[(&id(&q[0]), &id(&q[0]["options"][0]))]
+    )]));
+    let mut changed = q[0].clone();
+    changed["options"] = json!([q[0]["options"][1], q[0]["options"][2]]);
+    // The lock on the party stops the reply after it locks the event and before it
+    // writes the answer.
+    let txn = w.app.db.begin().await.expect("begin");
+    let lock = format!("SELECT 1 FROM parties WHERE id = '{}' FOR UPDATE", s.party);
+    txn.execute_unprepared(&lock).await.expect("lock");
+    let saved = AtomicBool::new(false);
+
+    let (response, _, ()) = tokio::join!(
+        w.put(&s.party, body),
+        async {
+            tokio::time::sleep(REACH_THE_LOCK).await;
+            w.questions(&golf, json!([changed])).await;
+            saved.store(true, Ordering::SeqCst);
+        },
+        async {
+            tokio::time::sleep(REACH_THE_LOCK * 2).await;
+            assert!(!saved.load(Ordering::SeqCst), "the question save waits");
+            txn.commit().await.expect("commit");
+        }
+    );
+
+    // The reply goes first. Then the question save deletes its answer.
+    assert_eq!(attending(&response, &golf, &s.john), true);
+    assert_eq!(w.reply_count().await, 1);
+    assert_eq!(w.count("rsvp_answers").await, 0);
 }

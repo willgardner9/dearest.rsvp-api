@@ -2,9 +2,11 @@
 
 pub use super::email_tokens::Entity as EmailTokens;
 pub use super::event_invites::Entity as EventInvites;
+pub use super::event_questions::Entity as EventQuestions;
 pub use super::guests::Entity as Guests;
 pub use super::invites::Entity as Invites;
 pub use super::parties::Entity as Parties;
+pub use super::rsvp_answers::Entity as RsvpAnswers;
 pub use super::rsvps::Entity as Rsvps;
 pub use super::sessions::Entity as Sessions;
 pub use super::sites::Entity as Sites;

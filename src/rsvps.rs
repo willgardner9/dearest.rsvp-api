@@ -2,19 +2,22 @@
 //! party. A member reads the replies of one event.
 //!
 //! A guest sees only the events of the party, with IDs and names. Do not add contact
-//! details, the address or the tags. Do not write a name or a reply to a log.
+//! details, the address or the tags. Do not write a name or a reply to a log. Do not
+//! write a question, an option or an answer to a log.
 
 use std::collections::{HashMap, HashSet};
 
 use axum::{
     Json,
     extract::{Path, State},
+    http::StatusCode,
+    response::{IntoResponse, Response},
 };
 use chrono::{NaiveDate, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
     QuerySelect, Set, TransactionTrait,
-    sea_query::{Expr, LockType, OnConflict},
+    sea_query::{Expr, ExprTrait, IntoCondition, LockType, OnConflict},
 };
 use serde::{Deserialize, Serialize};
 use utoipa_axum::{router::OpenApiRouter, routes};
@@ -23,11 +26,20 @@ use uuid::Uuid;
 use crate::{
     AppState,
     auth::extract::TenantMember,
-    dto::EventReply,
-    entities::{event_invites, guests, parties, rsvps, wedding_events},
+    dto::{EventQuestion, EventReply},
+    entities::{
+        event_invites, event_questions::QuestionKind, guests, parties, rsvp_answers, rsvps,
+        wedding_events,
+    },
     error::{AppError, AppResult, ErrorBody},
     parties::{check_name, optional},
+    questions,
 };
+
+const MAX_ANSWER_LEN: usize = 500;
+
+/// The answers of some replies, by the event and the guest, then by the question.
+type Answers = HashMap<(Uuid, Uuid), HashMap<Uuid, String>>;
 
 pub fn tenant_routes() -> OpenApiRouter<AppState> {
     OpenApiRouter::new().routes(routes!(list_replies))
@@ -52,6 +64,8 @@ struct RsvpEvent {
     time_zone: String,
     place: Option<String>,
     note: Option<String>,
+    /// The questions to each guest who comes, in order.
+    questions: Vec<EventQuestion>,
     /// The guests of the party that have an invite to this event.
     people: Vec<Person>,
 }
@@ -65,6 +79,8 @@ struct Person {
     plus_one_of: Option<String>,
     /// `null` without a reply.
     attending: Option<bool>,
+    /// The answers, by the ID of the question.
+    answers: HashMap<Uuid, String>,
 }
 
 #[derive(Deserialize)]
@@ -78,6 +94,8 @@ struct Reply {
     event_id: Uuid,
     guest_id: Uuid,
     attending: bool,
+    /// The answers, by the ID of the question. Without effect if `attending` is false.
+    answers: HashMap<Uuid, String>,
 }
 
 #[derive(Deserialize)]
@@ -85,6 +103,65 @@ struct PlusOneName {
     guest_id: Uuid,
     /// A blank name removes the name.
     name: String,
+}
+
+/// Why the API does not save the replies.
+#[derive(Debug)]
+pub enum SaveError {
+    App(AppError),
+    /// The answers that are not good, in the order of the body, then of the questions.
+    Problems(Vec<Problem>),
+}
+
+/// One answer that is not good. It does not hold the text of the answer.
+#[derive(Debug, Serialize)]
+pub struct Problem {
+    event_id: Uuid,
+    guest_id: Uuid,
+    question_id: Uuid,
+    code: ProblemCode,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "snake_case")]
+enum ProblemCode {
+    Required,
+    TooLong,
+    UnknownOption,
+}
+
+impl IntoResponse for SaveError {
+    fn into_response(self) -> Response {
+        /// Only the internal port gives this body, so its code is not an `ErrorCode`.
+        #[derive(Serialize)]
+        struct InvalidReply {
+            error: &'static str,
+            problems: Vec<Problem>,
+        }
+
+        match self {
+            Self::App(error) => error.into_response(),
+            Self::Problems(problems) => {
+                let body = InvalidReply {
+                    error: "invalid_reply",
+                    problems,
+                };
+                (StatusCode::BAD_REQUEST, Json(body)).into_response()
+            }
+        }
+    }
+}
+
+impl From<AppError> for SaveError {
+    fn from(error: AppError) -> Self {
+        Self::App(error)
+    }
+}
+
+impl From<sea_orm::DbErr> for SaveError {
+    fn from(error: sea_orm::DbErr) -> Self {
+        Self::App(error.into())
+    }
 }
 
 /// The guests of one party, in the order of the party.
@@ -110,6 +187,91 @@ async fn invite_pairs(
         .collect())
 }
 
+/// The answers that match `filter`, with one query.
+async fn answers_where(
+    db: &impl ConnectionTrait,
+    filter: impl IntoCondition,
+) -> AppResult<Answers> {
+    let mut answers = Answers::new();
+    for row in rsvp_answers::Entity::find().filter(filter).all(db).await? {
+        answers
+            .entry((row.event_id, row.guest_id))
+            .or_default()
+            .insert(row.question_id, row.value);
+    }
+    Ok(answers)
+}
+
+/// Check one answer that is not blank. Give the text to store.
+fn check_answer(question: &EventQuestion, value: &str) -> Result<String, ProblemCode> {
+    match question.kind {
+        QuestionKind::Text if value.chars().count() > MAX_ANSWER_LEN => Err(ProblemCode::TooLong),
+        QuestionKind::Text => Ok(value.to_owned()),
+        // The question save deletes answers by the exact text of the ID of the option.
+        // Thus store that text, also if the body has a different form of the UUID.
+        QuestionKind::Choice => value
+            .parse::<Uuid>()
+            .ok()
+            .filter(|id| question.options.iter().any(|option| option.id == *id))
+            .map(|id| id.to_string())
+            .ok_or(ProblemCode::UnknownOption),
+    }
+}
+
+/// Check the answers of each guest who comes, and give the rows to save. A question that
+/// is not there now stops the check before the problems.
+fn check_answers(
+    replies: &[Reply],
+    questions: &HashMap<Uuid, Vec<EventQuestion>>,
+) -> Result<Vec<rsvp_answers::ActiveModel>, SaveError> {
+    let mut rows = Vec::new();
+    let mut problems = Vec::new();
+    for reply in replies.iter().filter(|reply| reply.attending) {
+        let of_event = questions
+            .get(&reply.event_id)
+            .map_or(&[][..], Vec::as_slice);
+        if !reply
+            .answers
+            .keys()
+            .all(|id| of_event.iter().any(|question| question.id == *id))
+        {
+            return Err(AppError::RsvpChanged.into());
+        }
+        for question in of_event {
+            let value = reply
+                .answers
+                .get(&question.id)
+                .map(|value| value.trim())
+                .filter(|value| !value.is_empty());
+            let checked = match value {
+                Some(value) => check_answer(question, value).map(Some),
+                None if question.required => Err(ProblemCode::Required),
+                None => Ok(None),
+            };
+            match checked {
+                Ok(Some(value)) => rows.push(rsvp_answers::ActiveModel {
+                    event_id: Set(reply.event_id),
+                    guest_id: Set(reply.guest_id),
+                    question_id: Set(question.id),
+                    value: Set(value),
+                }),
+                Ok(None) => {}
+                Err(code) => problems.push(Problem {
+                    event_id: reply.event_id,
+                    guest_id: reply.guest_id,
+                    question_id: question.id,
+                    code,
+                }),
+            }
+        }
+    }
+    if problems.is_empty() {
+        Ok(rows)
+    } else {
+        Err(SaveError::Problems(problems))
+    }
+}
+
 /// The events of a party and the replies to them.
 pub async fn load(
     db: &impl ConnectionTrait,
@@ -124,6 +286,7 @@ pub async fn load(
     let members = party_guests(db, party_id).await?;
     let ids: Vec<Uuid> = members.iter().map(|guest| guest.id).collect();
     let invites = invite_pairs(db, ids.iter().copied()).await?;
+    let mut answers = answers_where(db, rsvp_answers::Column::GuestId.is_in(ids.clone())).await?;
     let replies: HashMap<(Uuid, Uuid), bool> = rsvps::Entity::find()
         .filter(rsvps::Column::GuestId.is_in(ids))
         .all(db)
@@ -141,6 +304,8 @@ pub async fn load(
         .order_by_asc(wedding_events::Column::Id)
         .all(db)
         .await?;
+    let event_ids: Vec<Uuid> = events.iter().map(|event| event.id).collect();
+    let mut questions = questions::of_events(db, &event_ids).await?;
 
     let host_names: HashMap<Uuid, &str> = members
         .iter()
@@ -160,6 +325,7 @@ pub async fn load(
                         .and_then(|host| host_names.get(&host))
                         .map(|name| (*name).to_owned()),
                     attending: replies.get(&(event.id, guest.id)).copied(),
+                    answers: answers.remove(&(event.id, guest.id)).unwrap_or_default(),
                 })
                 .collect();
             RsvpEvent {
@@ -172,6 +338,7 @@ pub async fn load(
                 time_zone: event.time_zone,
                 place: event.place,
                 note: event.note,
+                questions: questions.remove(&event.id).unwrap_or_default(),
                 people,
             }
         })
@@ -187,27 +354,37 @@ pub async fn load(
     })
 }
 
-/// Save the replies and the names of the plus ones of one party. The API saves all of
-/// them or none of them. A reply that is not in the body stays.
+/// Save the replies, the answers and the names of the plus ones of one party. The API
+/// saves all of them or none of them. A reply that is not in the body stays, with its
+/// answers.
 pub async fn save(
     db: &DatabaseConnection,
     tenant_id: Uuid,
     party_id: Uuid,
     body: SaveRsvpBody,
-) -> AppResult<PartyRsvp> {
+) -> Result<PartyRsvp, SaveError> {
     let mut pairs = HashSet::new();
     if !body
         .replies
         .iter()
         .all(|reply| pairs.insert((reply.event_id, reply.guest_id)))
     {
-        return Err(AppError::InvalidInput);
+        return Err(AppError::InvalidInput.into());
+    }
+    // Postgres cannot store the NUL character in a text column.
+    let mut sent = body
+        .replies
+        .iter()
+        .filter(|reply| reply.attending)
+        .flat_map(|reply| reply.answers.values());
+    if sent.any(|value| value.contains('\0')) {
+        return Err(AppError::InvalidInput.into());
     }
     let mut named = HashSet::new();
     let mut plus_one_names = Vec::new();
     for entry in body.plus_one_names {
         if !named.insert(entry.guest_id) {
-            return Err(AppError::InvalidInput);
+            return Err(AppError::InvalidInput.into());
         }
         plus_one_names.push((entry.guest_id, optional(Some(entry.name), check_name)?));
     }
@@ -224,7 +401,7 @@ pub async fn save(
         .all(&txn)
         .await?;
     if events.len() != event_ids.len() {
-        return Err(AppError::RsvpChanged);
+        return Err(AppError::RsvpChanged.into());
     }
     // The lock stops a change of the guests before the commit.
     parties::Entity::find_by_id(party_id)
@@ -242,8 +419,12 @@ pub async fn save(
         .map(|guest| guest.id)
         .collect();
     if !pairs.is_subset(&invites) || !named.is_subset(&plus_ones) {
-        return Err(AppError::RsvpChanged);
+        return Err(AppError::RsvpChanged.into());
     }
+    // The lock on the events stops a change of the questions before the commit.
+    let event_ids: Vec<Uuid> = event_ids.into_iter().collect();
+    let questions = questions::of_events(&txn, &event_ids).await?;
+    let answers = check_answers(&body.replies, &questions)?;
 
     // Each reply has an invite, so one statement holds them all.
     if !body.replies.is_empty() {
@@ -260,6 +441,22 @@ pub async fn save(
                     .update_columns([rsvps::Column::Attending, rsvps::Column::UpdatedAt])
                     .to_owned(),
             )
+            .exec_without_returning(&txn)
+            .await?;
+        // Delete the old answers of each pair. The new ones follow.
+        rsvp_answers::Entity::delete_many()
+            .filter(
+                Expr::tuple([
+                    Expr::col(rsvp_answers::Column::EventId),
+                    Expr::col(rsvp_answers::Column::GuestId),
+                ])
+                .in_tuples(pairs),
+            )
+            .exec(&txn)
+            .await?;
+    }
+    if !answers.is_empty() {
+        rsvp_answers::Entity::insert_many(answers)
             .exec_without_returning(&txn)
             .await?;
     }
@@ -300,5 +497,10 @@ async fn list_replies(
         .order_by_asc(rsvps::Column::GuestId)
         .all(&state.db)
         .await?;
-    Ok(Json(replies.into_iter().map(EventReply::from).collect()))
+    let mut answers = answers_where(&state.db, rsvp_answers::Column::EventId.eq(event_id)).await?;
+    let replies = replies.into_iter().map(|reply| {
+        let answers = answers.remove(&(event_id, reply.guest_id));
+        EventReply::new(reply, answers.unwrap_or_default())
+    });
+    Ok(Json(replies.collect()))
 }

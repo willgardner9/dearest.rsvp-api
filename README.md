@@ -165,13 +165,14 @@ Prefer to roll forward: correct the fault, and deploy a new image.
 
 Warning: `down` deletes all replies of the guests and the time zones of all events. The events, the invites, the parties, the guests and the sites stay.
 
-Warning: `migration down -n 2` removes the last two migrations that ran. If the two new migrations did not run, the last migrations are older ones, and their `down` deletes data. For `m20270101_000003_create_event_tables`, all events and invites are lost. For `m20270101_000002_add_party_names_and_plus_ones`, all party names, all tags, all guests without a name and all links from a plus one to its host are lost. Always do step 3 before step 4.
+Warning: `migration down -n 2` removes the last two migrations that ran. If the two new migrations did not run, the last migrations are older ones, and their `down` deletes data. For `m20270101_000003_create_event_tables`, all events and invites are lost. For `m20270101_000002_add_party_names_and_plus_ones`, all party names, all tags, all guests without a name and all links from a plus one to its host are lost. Always do step 4 before step 5.
 
 To go back to the previous API image:
 
-1. Keep the new image. The old image cannot run `down` or `status`, because it does not have the migration files.
-2. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migrations again after `down`.
-3. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
+1. Roll back the two web images (web and `sites`) before you change the API. In Dokploy, set the image tag of each application to the last commit SHA before the RSVP change, and deploy it. CI builds an image only for a commit that changes it, so the two SHAs can be different. Find them in the GitHub packages of the web repository. The old API has no `/rsvp` route and gives `404`. The new `sites` server reads the `404` as a party that is not there, and removes the party cookie. Then each name search ends at the name search again.
+2. Keep the new API image. The old image cannot run `down` or `status`, because it does not have the migration files.
+3. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migrations again after `down`.
+4. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
 
    ```bash
    docker run --rm --network <database network> -e DATABASE_URL='<connection string>' \
@@ -192,13 +193,14 @@ To go back to the previous API image:
    Migration 'm20270102_000002_create_rsvps_table'... Applied
    ```
 
-4. Read the status of `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table`.
+5. Read the status of `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table`.
    - If the two statuses are `Applied`, run the same command with `migration down -n 2` in place of `migration status`. The output must say `Rolling back migration 'm20270102_000002_create_rsvps_table'` and then `Rolling back migration 'm20270102_000001_add_event_time_zone'`. If it names a different migration, stop and ask for help.
    - If only `m20270102_000001_add_event_time_zone` is `Applied`, use `migration down -n 1`. The output must name only that migration.
-   - If the two statuses are `Pending`, do not run `down`. The new column and the new table do not exist. Go to step 5.
-5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
-6. Revert the change on API `main`. If you do not, the next deploy applies the migrations again.
-7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+   - If the two statuses are `Pending`, do not run `down`. The new column and the new table do not exist. Go to step 6.
+6. Deploy the old API image: in Dokploy, set the image tag to the old commit SHA. Start the service.
+7. Revert the change on API `main`. If you do not, the next deploy applies the migrations again.
+8. After the revert deploys, set the image tag of the API in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+9. Revert the change on web `main`. After the revert deploys, set the image tags of web and `sites` to `latest` again.
 
 `-n 2` removes only the last two migrations that ran. If a later release adds more migrations, count them and change the number.
 

@@ -2,7 +2,10 @@
 //! A member reads the replies of one event.
 mod common;
 
-use std::time::Duration;
+use std::{
+    sync::atomic::{AtomicBool, Ordering},
+    time::Duration,
+};
 
 use axum::http::{Method, StatusCode};
 use common::{TestApp, TestResponse};
@@ -688,11 +691,10 @@ async fn a_save_gives_each_problem() {
 
     // The limit counts characters, not bytes.
     let long = "é".repeat(501);
-    let mut body = replies(json!([
+    let body = replies(json!([
         coming(&golf, &s.priya, &[(&food, &long), (&song, &long)]),
         coming(&golf, &s.john, &[(&song, " ")]),
     ]));
-    body["plus_one_names"] = json!([]);
     let response = w.put(&s.party, body).await;
 
     // The order of the body, then the order of the questions.
@@ -1009,4 +1011,49 @@ async fn a_reply_and_an_invite_save_do_not_deadlock() {
         |party, _| format!("SELECT 1 FROM parties WHERE id = '{party}' FOR SHARE"),
     )
     .await;
+}
+
+#[tokio::test]
+async fn a_question_save_waits_for_a_reply_save() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let q = w
+        .questions(
+            &golf,
+            json!([choice("Meal", true, &["Beef", "Fish", "Veg"])]),
+        )
+        .await;
+    let body = replies(json!([coming(
+        &golf,
+        &s.john,
+        &[(&id(&q[0]), &id(&q[0]["options"][0]))]
+    )]));
+    let mut changed = q[0].clone();
+    changed["options"] = json!([q[0]["options"][1], q[0]["options"][2]]);
+    // The lock on the party stops the reply after it locks the event and before it
+    // writes the answer.
+    let txn = w.app.db.begin().await.expect("begin");
+    let lock = format!("SELECT 1 FROM parties WHERE id = '{}' FOR UPDATE", s.party);
+    txn.execute_unprepared(&lock).await.expect("lock");
+    let saved = AtomicBool::new(false);
+
+    let (response, _, ()) = tokio::join!(
+        w.put(&s.party, body),
+        async {
+            tokio::time::sleep(REACH_THE_LOCK).await;
+            w.questions(&golf, json!([changed])).await;
+            saved.store(true, Ordering::SeqCst);
+        },
+        async {
+            tokio::time::sleep(REACH_THE_LOCK * 2).await;
+            assert!(!saved.load(Ordering::SeqCst), "the question save waits");
+            txn.commit().await.expect("commit");
+        }
+    );
+
+    // The reply goes first. Then the question save deletes its answer.
+    assert_eq!(attending(&response, &golf, &s.john), true);
+    assert_eq!(w.reply_count().await, 1);
+    assert_eq!(w.count("rsvp_answers").await, 0);
 }

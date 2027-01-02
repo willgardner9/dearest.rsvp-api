@@ -6,8 +6,9 @@ pub struct Migration;
 #[async_trait::async_trait]
 impl MigrationTrait for Migration {
     async fn up(&self, manager: &SchemaManager) -> Result<(), DbErr> {
-        // An answer belongs to a reply and to a question. To remove one of them deletes
-        // the answer. The options of a `choice` question are in one JSON value.
+        // An answer belongs to a reply and to a question. If you delete one of them, the
+        // database also deletes the answer. The options of a `choice` question are in one
+        // JSON value.
         manager
             .get_connection()
             .execute_unprepared(
@@ -31,6 +32,7 @@ CREATE TABLE rsvp_answers (
     FOREIGN KEY (event_id, guest_id) REFERENCES rsvps (event_id, guest_id) ON DELETE CASCADE
 );
 CREATE INDEX rsvp_answers_question_id_idx ON rsvp_answers (question_id);
+CREATE INDEX rsvp_answers_guest_id_idx ON rsvp_answers (guest_id);
 "#,
             )
             .await?;

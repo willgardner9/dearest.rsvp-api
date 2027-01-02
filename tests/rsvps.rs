@@ -1,0 +1,500 @@
+//! The replies of a party. The `sites` server reads and saves them on the internal port.
+mod common;
+
+use std::time::Duration;
+
+use axum::http::{Method, StatusCode};
+use common::{TestApp, TestResponse};
+use sea_orm::{ConnectionTrait, DatabaseBackend, DbErr, Statement, TransactionTrait};
+use serde_json::{Value, json};
+use uuid::Uuid;
+
+/// A verified user and a wedding with the published site `alex-and-sam`.
+struct Wedding {
+    app: TestApp,
+    cookie: String,
+    tenant: Uuid,
+}
+
+async fn wedding() -> Wedding {
+    let app = TestApp::spawn().await;
+    let cookie = app.verified_user("alex@example.com").await;
+    let tenant = app.create_tenant(&cookie, "Alex & Sam").await;
+    // The first save of the settings publishes the site.
+    let response = app
+        .request(
+            Method::PUT,
+            &format!("/tenants/{tenant}/site/settings"),
+            Some(json!({ "slug": "alex-and-sam" })),
+            Some(&cookie),
+        )
+        .await;
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    Wedding {
+        app,
+        cookie,
+        tenant,
+    }
+}
+
+impl Wedding {
+    /// Send a request of the member and check the status.
+    async fn member(
+        &self,
+        method: Method,
+        path: &str,
+        body: Option<Value>,
+        status: StatusCode,
+    ) -> Value {
+        let path = format!("/tenants/{}{path}", self.tenant);
+        let response = self
+            .app
+            .request(method, &path, body, Some(&self.cookie))
+            .await;
+        assert_eq!(response.status, status, "{:?}", response.body);
+        response.body
+    }
+
+    async fn add_party(&self, guests: Value) -> Value {
+        let party = json!({ "name": "Secret label", "tags": ["secrettag"],
+            "address": "1 High Street", "guests": guests });
+        let body = json!({ "parties": [party] });
+        let made = self
+            .member(Method::POST, "/parties", Some(body), StatusCode::CREATED)
+            .await;
+        made[0].clone()
+    }
+
+    /// John Smith with a plus one whose name is not known, and Priya Patel.
+    async fn smiths(&self) -> Smiths {
+        let mut john = guest("John Smith");
+        john["plus_ones"] = json!([
+            { "name": null, "email": null, "phone": null, "tags": [] }
+        ]);
+        let party = self.add_party(json!([john, guest("Priya Patel")])).await;
+        Smiths {
+            party: id(&party),
+            john: id(&party["guests"][0]),
+            extra: id(&party["guests"][0]["plus_ones"][0]),
+            priya: id(&party["guests"][1]),
+        }
+    }
+
+    async fn event(&self, name: &str, date: Option<&str>, invite: &[&str]) -> String {
+        let body = json!({ "name": name, "date": date, "start_time": "10:00",
+            "time_zone": "Europe/London", "place": null, "note": null });
+        let made = self
+            .member(Method::POST, "/events", Some(body), StatusCode::CREATED)
+            .await;
+        let event = id(&made);
+        self.invite(&event, invite, &[]).await;
+        event
+    }
+
+    async fn invite(&self, event: &str, add: &[&str], remove: &[&str]) {
+        let path = format!("/events/{event}/invites");
+        let body = json!({ "add": add, "remove": remove });
+        self.member(Method::POST, &path, Some(body), StatusCode::OK)
+            .await;
+    }
+
+    async fn get(&self, party: &str) -> TestResponse {
+        self.app.internal_get(&rsvp_path(party)).await
+    }
+
+    async fn put(&self, party: &str, body: Value) -> TestResponse {
+        self.app.internal_put(&rsvp_path(party), body).await
+    }
+
+    async fn reply_count(&self) -> i64 {
+        let sql = "SELECT count(*) AS n FROM rsvps".to_owned();
+        self.app
+            .db
+            .query_one_raw(Statement::from_string(DatabaseBackend::Postgres, sql))
+            .await
+            .expect("count the replies")
+            .expect("a row")
+            .try_get("", "n")
+            .expect("a count")
+    }
+}
+
+struct Smiths {
+    party: String,
+    john: String,
+    extra: String,
+    priya: String,
+}
+
+fn guest(name: &str) -> Value {
+    json!({ "name": name, "email": "secret@example.com", "phone": "07700 900123",
+        "tags": ["secrettag"], "plus_ones": [] })
+}
+
+fn id(value: &Value) -> String {
+    value["id"].as_str().expect("an ID").to_owned()
+}
+
+fn rsvp_path(party: &str) -> String {
+    format!("/internal/sites/alex-and-sam/parties/{party}/rsvp")
+}
+
+fn reply(event: &str, guest: &str, attending: bool) -> Value {
+    json!({ "event_id": event, "guest_id": guest, "attending": attending })
+}
+
+fn replies(replies: Value) -> Value {
+    json!({ "replies": replies, "plus_one_names": [] })
+}
+
+fn names(plus_one_names: Value) -> Value {
+    json!({ "replies": [], "plus_one_names": plus_one_names })
+}
+
+/// The reply of one guest to one event in a response.
+fn attending(response: &TestResponse, event: &str, guest: &str) -> Value {
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let events = response.body["events"].as_array().expect("events");
+    let found = events
+        .iter()
+        .find(|item| item["id"] == event)
+        .expect("the event");
+    let people = found["people"].as_array().expect("people");
+    let person = people
+        .iter()
+        .find(|item| item["guest_id"] == guest)
+        .expect("the person");
+    person["attending"].clone()
+}
+
+fn assert_error(response: &TestResponse, status: StatusCode, code: &str) {
+    assert_eq!(response.status, status, "{:?}", response.body);
+    assert_eq!(response.body, json!({ "error": code }));
+}
+
+fn assert_changed(response: &TestResponse) {
+    assert_error(response, StatusCode::CONFLICT, "rsvp_changed");
+}
+
+#[tokio::test]
+async fn the_party_gets_only_its_events() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    w.event("Dinner", None, &[]).await;
+
+    let response = w.get(&s.party).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let events = response.body["events"].as_array().expect("events");
+    assert_eq!(events.len(), 1);
+    assert_eq!(events[0]["id"], golf);
+    assert_eq!(
+        events[0]["people"],
+        json!([{ "guest_id": s.john, "name": "John Smith", "plus_one_of": null,
+            "attending": null }])
+    );
+}
+
+#[tokio::test]
+async fn events_and_people_have_their_order() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let all = [s.priya.as_str(), &s.extra, &s.john];
+    let late = w.event("Dinner", Some("2027-06-14"), &all).await;
+    let none = w.event("Party", None, &[&s.john]).await;
+    let early = w.event("Golf", Some("2027-06-13"), &all).await;
+
+    let response = w.get(&s.party).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(response.body["party_id"], s.party);
+    assert_eq!(response.body["names"], json!(["John Smith", "Priya Patel"]));
+    let events = response.body["events"].as_array().expect("events");
+    let ids: Vec<&Value> = events.iter().map(|event| &event["id"]).collect();
+    assert_eq!(ids, [&json!(early), &json!(late), &json!(none)]);
+    assert_eq!(
+        events[0],
+        json!({ "id": early, "name": "Golf", "date": "2027-06-13", "start_time": "10:00",
+            "time_zone": "Europe/London", "place": null, "note": null,
+            "people": [
+                { "guest_id": s.john, "name": "John Smith", "plus_one_of": null,
+                    "attending": null },
+                { "guest_id": s.extra, "name": null, "plus_one_of": "John Smith",
+                    "attending": null },
+                { "guest_id": s.priya, "name": "Priya Patel", "plus_one_of": null,
+                    "attending": null },
+            ] })
+    );
+}
+
+#[tokio::test]
+async fn a_party_without_an_invite_gets_no_event() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    w.event("Golf", None, &[]).await;
+
+    let response = w.get(&s.party).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    assert_eq!(
+        response.body,
+        json!({ "party_id": s.party, "names": ["John Smith", "Priya Patel"], "events": [] })
+    );
+}
+
+#[tokio::test]
+async fn the_response_has_no_contact_details() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    w.event("Golf", None, &[&s.john]).await;
+
+    let response = w.get(&s.party).await;
+
+    assert_eq!(response.status, StatusCode::OK, "{:?}", response.body);
+    let text = response.body.to_string();
+    for value in [
+        "secret@example.com",
+        "07700 900123",
+        "1 High Street",
+        "secrettag",
+        "Secret label",
+    ] {
+        assert!(!text.contains(value), "{value}");
+    }
+}
+
+#[tokio::test]
+async fn a_reply_is_saved_and_can_change() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+
+    for value in [true, false] {
+        let body = replies(json!([reply(&golf, &s.john, value)]));
+        let saved = w.put(&s.party, body).await;
+        assert_eq!(attending(&saved, &golf, &s.john), value);
+        assert_eq!(attending(&w.get(&s.party).await, &golf, &s.john), value);
+    }
+    assert_eq!(w.reply_count().await, 1);
+}
+
+#[tokio::test]
+async fn a_save_keeps_the_other_replies() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+
+    w.put(&s.party, replies(json!([reply(&golf, &s.john, true)])))
+        .await;
+    let saved = w
+        .put(&s.party, replies(json!([reply(&golf, &s.priya, false)])))
+        .await;
+
+    assert_eq!(attending(&saved, &golf, &s.john), true);
+    assert_eq!(attending(&saved, &golf, &s.priya), false);
+}
+
+#[tokio::test]
+async fn a_guest_names_a_plus_one() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    w.event("Golf", None, &[&s.extra]).await;
+
+    for (sent, kept) in [(" Mary Jones ", json!("Mary Jones")), ("  ", Value::Null)] {
+        let body = names(json!([{ "guest_id": s.extra, "name": sent }]));
+        let saved = w.put(&s.party, body).await;
+
+        assert_eq!(saved.status, StatusCode::OK, "{:?}", saved.body);
+        assert_eq!(saved.body["events"][0]["people"][0]["name"], kept);
+        let parties = w
+            .member(Method::GET, "/parties", None, StatusCode::OK)
+            .await;
+        assert_eq!(parties[0]["guests"][0]["plus_ones"][0]["name"], kept);
+    }
+}
+
+#[tokio::test]
+async fn a_guest_cannot_rename_a_host() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+
+    let body = names(json!([{ "guest_id": s.john, "name": "Mary Jones" }]));
+    let response = w.put(&s.party, body).await;
+
+    assert_changed(&response);
+    let after = w.get(&s.party).await;
+    assert_eq!(after.body["names"], json!(["John Smith", "Priya Patel"]));
+}
+
+#[tokio::test]
+async fn a_reply_without_an_invite_changes_nothing() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let other = w.add_party(json!([guest("Bob")])).await;
+    let bob = id(&other["guests"][0]);
+    w.invite(&golf, &[&bob], &[]).await;
+    let unknown = Uuid::now_v7().to_string();
+
+    // No invite, a guest of a different party, and an unknown event.
+    for bad in [
+        reply(&golf, &s.priya, true),
+        reply(&golf, &bob, true),
+        reply(&unknown, &s.john, true),
+    ] {
+        let mut body = replies(json!([reply(&golf, &s.john, true), bad]));
+        body["plus_one_names"] = json!([{ "guest_id": s.extra, "name": "Mary" }]);
+
+        assert_changed(&w.put(&s.party, body).await);
+        assert_eq!(w.reply_count().await, 0);
+    }
+}
+
+#[tokio::test]
+async fn a_repeated_pair_is_invalid() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.extra]).await;
+    let name = json!({ "guest_id": s.extra, "name": "Mary" });
+
+    for body in [
+        replies(json!([
+            reply(&golf, &s.john, true),
+            reply(&golf, &s.john, false)
+        ])),
+        names(json!([name.clone(), name])),
+        names(json!([{ "guest_id": s.extra, "name": "a".repeat(101) }])),
+    ] {
+        let response = w.put(&s.party, body).await;
+        assert_error(&response, StatusCode::BAD_REQUEST, "invalid_input");
+    }
+    assert_eq!(w.reply_count().await, 0);
+}
+
+#[tokio::test]
+async fn a_party_of_a_different_wedding_is_404() {
+    let w = wedding().await;
+    let cookie = w.app.verified_user("eve@example.com").await;
+    let tenant = w.app.create_tenant(&cookie, "Eve & Kim").await;
+    let other = Wedding {
+        app: w.app,
+        cookie,
+        tenant,
+    };
+    let s = other.smiths().await;
+
+    for party in [s.party.as_str(), "nothing"] {
+        let response = other.get(party).await;
+        assert_error(&response, StatusCode::NOT_FOUND, "not_found");
+        let response = other.put(party, replies(json!([]))).await;
+        assert_error(&response, StatusCode::NOT_FOUND, "not_found");
+    }
+}
+
+#[tokio::test]
+async fn an_unpublished_site_has_no_rsvp() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    w.app
+        .db
+        .execute_unprepared("UPDATE sites SET published = NULL")
+        .await
+        .expect("unpublish");
+
+    let response = w.get(&s.party).await;
+    assert_error(&response, StatusCode::NOT_FOUND, "not_found");
+    let response = w.put(&s.party, replies(json!([]))).await;
+    assert_error(&response, StatusCode::NOT_FOUND, "not_found");
+}
+
+#[tokio::test]
+async fn a_removed_invite_deletes_the_reply() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    w.put(&s.party, replies(json!([reply(&golf, &s.john, true)])))
+        .await;
+    assert_eq!(w.reply_count().await, 1);
+
+    w.invite(&golf, &[], &[&s.john]).await;
+    w.invite(&golf, &[&s.john], &[]).await;
+
+    assert_eq!(
+        attending(&w.get(&s.party).await, &golf, &s.john),
+        Value::Null
+    );
+}
+
+#[tokio::test]
+async fn a_deleted_guest_or_event_deletes_the_reply() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let dinner = w.event("Dinner", None, &[&s.priya]).await;
+    let body = replies(json!([
+        reply(&golf, &s.john, true),
+        reply(&dinner, &s.priya, true)
+    ]));
+    w.put(&s.party, body).await;
+    assert_eq!(w.reply_count().await, 2);
+
+    let path = format!("/events/{golf}");
+    w.member(Method::DELETE, &path, None, StatusCode::NO_CONTENT)
+        .await;
+    assert_eq!(w.reply_count().await, 1);
+    let path = format!("/parties/{}", s.party);
+    w.member(Method::DELETE, &path, None, StatusCode::NO_CONTENT)
+        .await;
+    assert_eq!(w.reply_count().await, 0);
+}
+
+// The next tests hold the locks of a second save in a transaction of their own. The
+// wait gives the request time to stop at a lock.
+const REACH_THE_LOCK: Duration = Duration::from_millis(500);
+
+/// Run `lock` in a transaction, start a reply, then run `then` in the same transaction.
+/// Both saves must succeed. `lock` and `then` get the party ID and the event ID.
+async fn reply_during_a_save(
+    lock: impl FnOnce(&str, &str) -> String,
+    then: impl FnOnce(&str, &str) -> String,
+) {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let txn = w.app.db.begin().await.expect("begin");
+    txn.execute_unprepared(&lock(&s.party, &golf))
+        .await
+        .expect("lock");
+    let statement = then(&s.party, &golf);
+    let body = replies(json!([reply(&golf, &s.john, true)]));
+
+    let (response, ()) = tokio::join!(w.put(&s.party, body), async {
+        tokio::time::sleep(REACH_THE_LOCK).await;
+        let result: Result<_, DbErr> = txn.execute_unprepared(&statement).await;
+        result.expect("the other save continues");
+        txn.commit().await.expect("commit");
+    });
+
+    assert_eq!(attending(&response, &golf, &s.john), true);
+}
+
+#[tokio::test]
+async fn a_reply_and_a_party_save_do_not_deadlock() {
+    // A party save locks the party, then each event of a new plus one.
+    reply_during_a_save(
+        |party, _| format!("SELECT 1 FROM parties WHERE id = '{party}' FOR UPDATE"),
+        |_, event| format!("SELECT 1 FROM wedding_events WHERE id = '{event}' FOR KEY SHARE"),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn a_reply_and_an_invite_save_do_not_deadlock() {
+    // An invite save locks the event, then the party.
+    reply_during_a_save(
+        |_, event| format!("SELECT 1 FROM wedding_events WHERE id = '{event}' FOR NO KEY UPDATE"),
+        |party, _| format!("SELECT 1 FROM parties WHERE id = '{party}' FOR SHARE"),
+    )
+    .await;
+}

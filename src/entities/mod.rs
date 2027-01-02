@@ -7,6 +7,7 @@ pub mod event_invites;
 pub mod guests;
 pub mod invites;
 pub mod parties;
+pub mod rsvps;
 pub mod sessions;
 pub mod sites;
 pub mod tenants;

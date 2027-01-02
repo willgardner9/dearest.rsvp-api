@@ -1,5 +1,5 @@
-//! The events of a wedding. A member calls these routes. The internal port does not
-//! give events to a guest.
+//! The events of a wedding. A member calls these routes. The internal port gives a guest
+//! only the events of one party. See `rsvps`.
 
 use std::collections::{HashMap, HashSet};
 

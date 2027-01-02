@@ -7,6 +7,7 @@ mod m20261229_000002_create_guest_tables;
 mod m20270101_000001_add_guest_invite_links;
 mod m20270101_000002_add_party_names_and_plus_ones;
 mod m20270101_000003_create_event_tables;
+mod m20270102_000001_add_event_time_zone;
 
 pub struct Migrator;
 
@@ -21,6 +22,7 @@ impl MigratorTrait for Migrator {
             Box::new(m20270101_000001_add_guest_invite_links::Migration),
             Box::new(m20270101_000002_add_party_names_and_plus_ones::Migration),
             Box::new(m20270101_000003_create_event_tables::Migration),
+            Box::new(m20270102_000001_add_event_time_zone::Migration),
         ]
     }
 }

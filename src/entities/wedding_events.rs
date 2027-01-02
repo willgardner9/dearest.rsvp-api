@@ -11,8 +11,11 @@ pub struct Model {
     #[sea_orm(column_type = "Text")]
     pub name: String,
     pub date: Option<Date>,
-    /// The local time of the place. It has no time zone.
+    /// The local time of the place, in `time_zone`.
     pub start_time: Option<Time>,
+    /// The IANA name of the time zone of the place, such as `Europe/London`.
+    #[sea_orm(column_type = "Text")]
+    pub time_zone: String,
     #[sea_orm(column_type = "Text", nullable)]
     pub place: Option<String>,
     #[sea_orm(column_type = "Text", nullable)]

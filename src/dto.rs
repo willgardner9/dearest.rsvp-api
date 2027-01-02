@@ -170,6 +170,8 @@ pub struct WeddingEvent {
     /// `HH:MM`, the local time of the place.
     #[schema(required = true)]
     pub start_time: Option<String>,
+    /// The IANA name of the time zone of the place, such as `Europe/London`.
+    pub time_zone: String,
     #[schema(required = true)]
     pub place: Option<String>,
     #[schema(required = true)]
@@ -186,6 +188,7 @@ impl WeddingEvent {
             start_time: model
                 .start_time
                 .map(|time| time.format("%H:%M").to_string()),
+            time_zone: model.time_zone,
             place: model.place,
             note: model.note,
             guest_ids,

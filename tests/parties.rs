@@ -384,8 +384,9 @@ async fn update_keeps_the_invite_token() {
 async fn the_migration_gives_a_token_to_each_old_party() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
-    // Remove the events and the party names, then the migration of the tokens.
-    Migrator::down(&app.db, Some(3)).await.expect("down");
+    // Remove the time zones, the events and the party names, then the migration of the
+    // tokens.
+    Migrator::down(&app.db, Some(4)).await.expect("down");
     app.db
         .execute_unprepared(&format!(
             "INSERT INTO parties (id, tenant_id) VALUES \

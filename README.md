@@ -59,6 +59,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests, and this count includes each plus one. A party can have a `name` and `tags`, and a guest can have `tags` and `plus_ones`. The API saves all of them or none of them. |
 | `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the `name`, the `tags`, the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. A plus one stays with its host, and the API deletes it with the host. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
+| `POST /tenants/{tenant_id}/events`, `PUT /tenants/{tenant_id}/events/{event_id}` | Verified member | Add or change an event. The body must have a `time_zone`, which is the IANA name of the time zone of the place, for example `Europe/London`. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
@@ -129,6 +130,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20261229_000002_create_guest_tables` | `parties`, `guests` |
 | `m20270101_000001_add_guest_invite_links` | `parties` (adds the `invite_token` column), `sites` (removes the level `pin`) |
 | `m20270101_000002_add_party_names_and_plus_ones` | `parties` (adds `name` and `tags`), `guests` (adds `tags` and `plus_one_of_guest_id`) |
+| `m20270102_000001_add_event_time_zone` | `wedding_events` (adds the `time_zone` column) |
 
 Install the SeaORM CLI one time:
 

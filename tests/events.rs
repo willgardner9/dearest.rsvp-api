@@ -37,7 +37,8 @@ async fn delete(app: &TestApp, cookie: &str, tenant: Uuid, id: &str) -> TestResp
 }
 
 fn event(name: &str, date: Option<&str>, start_time: Option<&str>) -> Value {
-    json!({ "name": name, "date": date, "start_time": start_time, "place": null, "note": null })
+    json!({ "name": name, "date": date, "start_time": start_time, "time_zone": "Europe/London",
+        "place": null, "note": null })
 }
 
 /// A valid event with one field changed.
@@ -78,7 +79,7 @@ async fn create_gives_the_event() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
     let body = json!({ "name": "Golf", "date": "2027-06-13", "start_time": "14:00",
-        "place": "Links Club", "note": "Bring shoes" });
+        "time_zone": "Europe/London", "place": "Links Club", "note": "Bring shoes" });
     let response = create(&app, &cookie, tenant, body.clone()).await;
     assert_eq!(response.status, StatusCode::CREATED, "{:?}", response.body);
     let mut expected = body;
@@ -93,7 +94,7 @@ async fn create_cleans_the_fields() {
     let app = TestApp::spawn().await;
     let (cookie, tenant) = wedding(&app, "alex@example.com").await;
     let body = json!({ "name": " Golf ", "date": null, "start_time": null,
-        "place": "  ", "note": "" });
+        "time_zone": "Europe/London", "place": "  ", "note": "" });
     let response = create(&app, &cookie, tenant, body).await;
     assert_eq!(response.status, StatusCode::CREATED, "{:?}", response.body);
     assert_eq!(response.body["name"], "Golf");
@@ -117,13 +118,39 @@ async fn create_rejects_bad_input() {
         ("time with seconds", with("start_time", json!("14:00:00"))),
         (
             "no date field",
-            json!({ "name": "Golf", "start_time": null, "place": null, "note": null }),
+            json!({ "name": "Golf", "start_time": null, "time_zone": "Europe/London",
+                "place": null, "note": null }),
+        ),
+        (
+            "no time zone field",
+            json!({ "name": "Golf", "date": null, "start_time": null, "place": null,
+                "note": null }),
+        ),
+        ("null time zone", with("time_zone", json!(null))),
+        ("blank time zone", with("time_zone", json!(""))),
+        ("city without area", with("time_zone", json!("London"))),
+        (
+            "unknown time zone",
+            with("time_zone", json!("Europe/Nowhere")),
         ),
     ];
     for (label, body) in cases {
         assert_invalid(&create(&app, &cookie, tenant, body).await, label);
     }
     assert_eq!(list(&app, &cookie, tenant).await.body, json!([]));
+}
+
+#[tokio::test]
+async fn an_event_keeps_its_time_zone() {
+    let app = TestApp::spawn().await;
+    let (cookie, tenant) = wedding(&app, "alex@example.com").await;
+    let made = create(&app, &cookie, tenant, event("Golf", None, None)).await;
+    assert_eq!(made.body["time_zone"], "Europe/London");
+    let id = text(&made.body["id"]);
+    let body = with("time_zone", json!("Asia/Tokyo"));
+    let saved = update(&app, &cookie, tenant, id, body).await;
+    assert_eq!(saved.body["time_zone"], "Asia/Tokyo");
+    assert_eq!(list(&app, &cookie, tenant).await.body, json!([saved.body]));
 }
 
 #[tokio::test]

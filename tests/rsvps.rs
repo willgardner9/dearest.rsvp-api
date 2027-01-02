@@ -1,4 +1,5 @@
 //! The replies of a party. The `sites` server reads and saves them on the internal port.
+//! A member reads the replies of one event.
 mod common;
 
 use std::time::Duration;
@@ -447,6 +448,87 @@ async fn a_deleted_guest_or_event_deletes_the_reply() {
     w.member(Method::DELETE, &path, None, StatusCode::NO_CONTENT)
         .await;
     assert_eq!(w.reply_count().await, 0);
+}
+
+fn replies_path(event: &str) -> String {
+    format!("/events/{event}/replies")
+}
+
+#[tokio::test]
+async fn a_member_lists_the_replies() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya]).await;
+    let dinner = w.event("Dinner", None, &[&s.john]).await;
+    let body = replies(json!([
+        reply(&golf, &s.john, false),
+        reply(&dinner, &s.john, true)
+    ]));
+    w.put(&s.party, body).await;
+
+    let path = replies_path(&golf);
+    let listed = w.member(Method::GET, &path, None, StatusCode::OK).await;
+
+    let updated_at = listed[0]["updated_at"].as_str().expect("a time");
+    chrono::DateTime::parse_from_rfc3339(updated_at).expect("RFC 3339");
+    assert_eq!(
+        listed,
+        json!([{ "guest_id": s.john, "attending": false, "updated_at": updated_at }])
+    );
+}
+
+#[tokio::test]
+async fn the_replies_are_in_the_order_of_the_guests() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john, &s.priya, &s.extra]).await;
+    let mut guests = [s.john.clone(), s.priya.clone(), s.extra.clone()];
+    guests.sort();
+    for guest in guests.iter().rev() {
+        w.put(&s.party, replies(json!([reply(&golf, guest, true)])))
+            .await;
+    }
+
+    let path = replies_path(&golf);
+    let listed = w.member(Method::GET, &path, None, StatusCode::OK).await;
+
+    let listed = listed.as_array().expect("replies");
+    let ids: Vec<&str> = listed
+        .iter()
+        .map(|item| item["guest_id"].as_str().expect("an ID"))
+        .collect();
+    assert_eq!(ids, guests);
+}
+
+#[tokio::test]
+async fn replies_of_a_different_wedding_are_404() {
+    let w = wedding().await;
+    let s = w.smiths().await;
+    let golf = w.event("Golf", None, &[&s.john]).await;
+    let cookie = w.app.verified_user("eve@example.com").await;
+    let tenant = w.app.create_tenant(&cookie, "Eve & Kim").await;
+
+    // The wedding of the event, then the wedding of the other user.
+    for (tenant, event) in [
+        (w.tenant, golf.as_str()),
+        (tenant, golf.as_str()),
+        (tenant, "nothing"),
+    ] {
+        let path = format!("/tenants/{tenant}{}", replies_path(event));
+        let response = w.app.request(Method::GET, &path, None, Some(&cookie)).await;
+        assert_error(&response, StatusCode::NOT_FOUND, "not_found");
+    }
+}
+
+#[tokio::test]
+async fn replies_need_a_session() {
+    let w = wedding().await;
+    let golf = w.event("Golf", None, &[]).await;
+
+    let path = format!("/tenants/{}{}", w.tenant, replies_path(&golf));
+    let response = w.app.request(Method::GET, &path, None, None).await;
+
+    assert_error(&response, StatusCode::UNAUTHORIZED, "unauthenticated");
 }
 
 // The next tests hold the locks of a second save in a transaction of their own. The

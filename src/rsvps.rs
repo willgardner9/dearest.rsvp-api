@@ -1,10 +1,15 @@
-//! The replies of one party to its events. The internal port gives and saves them.
+//! The replies to the events. The internal port gives and saves the replies of one
+//! party. A member reads the replies of one event.
 //!
 //! A guest sees only the events of the party, with IDs and names. Do not add contact
 //! details, the address or the tags. Do not write a name or a reply to a log.
 
 use std::collections::{HashMap, HashSet};
 
+use axum::{
+    Json,
+    extract::{Path, State},
+};
 use chrono::{NaiveDate, Utc};
 use sea_orm::{
     ColumnTrait, ConnectionTrait, DatabaseConnection, EntityTrait, QueryFilter, QueryOrder,
@@ -12,13 +17,21 @@ use sea_orm::{
     sea_query::{Expr, LockType, OnConflict},
 };
 use serde::{Deserialize, Serialize};
+use utoipa_axum::{router::OpenApiRouter, routes};
 use uuid::Uuid;
 
 use crate::{
+    AppState,
+    auth::extract::TenantMember,
+    dto::EventReply,
     entities::{event_invites, guests, parties, rsvps, wedding_events},
-    error::{AppError, AppResult},
+    error::{AppError, AppResult, ErrorBody},
     parties::{check_name, optional},
 };
+
+pub fn tenant_routes() -> OpenApiRouter<AppState> {
+    OpenApiRouter::new().routes(routes!(list_replies))
+}
 
 /// The events of one party, with the reply of each invited guest.
 #[derive(Serialize)]
@@ -260,4 +273,32 @@ pub async fn save(
     let saved = load(&txn, tenant_id, party_id).await?;
     txn.commit().await?;
     Ok(saved)
+}
+
+#[utoipa::path(get, path = "/{tenant_id}/events/{event_id}/replies", operation_id = "listReplies", tag = "events",
+    params(("tenant_id" = Uuid, Path), ("event_id" = Uuid, Path)),
+    security(("session" = [])), responses(
+    (status = 200, description = "The replies to the event, in the order of the guest IDs. A guest without a reply is not in the list.", body = Vec<EventReply>),
+    (status = 401, description = "unauthenticated", body = ErrorBody),
+    (status = 403, description = "email_not_verified", body = ErrorBody),
+    (status = 404, description = "not_found", body = ErrorBody),
+    (status = 500, description = "internal", body = ErrorBody),
+))]
+async fn list_replies(
+    State(state): State<AppState>,
+    member: TenantMember,
+    Path((_, event_id)): Path<(String, String)>,
+) -> AppResult<Json<Vec<EventReply>>> {
+    let event_id: Uuid = event_id.parse().map_err(|_| AppError::NotFound)?;
+    wedding_events::Entity::find_by_id(event_id)
+        .filter(wedding_events::Column::TenantId.eq(member.tenant.id))
+        .one(&state.db)
+        .await?
+        .ok_or(AppError::NotFound)?;
+    let replies = rsvps::Entity::find()
+        .filter(rsvps::Column::EventId.eq(event_id))
+        .order_by_asc(rsvps::Column::GuestId)
+        .all(&state.db)
+        .await?;
+    Ok(Json(replies.into_iter().map(EventReply::from).collect()))
 }

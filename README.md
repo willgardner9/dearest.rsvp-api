@@ -60,6 +60,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the `name`, the `tags`, the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. A plus one stays with its host, and the API deletes it with the host. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
 | `POST /tenants/{tenant_id}/events`, `PUT /tenants/{tenant_id}/events/{event_id}` | Verified member | Add or change an event. The body must have a `time_zone`, which is the IANA name of the time zone of the place, for example `Europe/London`. |
+| `GET /tenants/{tenant_id}/events/{event_id}/replies` | Verified member | The replies to an event, with `guest_id`, `attending` and `updated_at`, in the order of `guest_id`. A guest without a reply is not in the list. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
@@ -261,7 +262,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/identify.rs`: how a guest proves which party they are: the invite link and the name search
 - `src/sites.rs`: the site routes of a tenant, the slug rules, the default document, the document checks, and the publish
 - `src/internal.rs`: the routes of the internal port
-- `src/rsvps.rs`: the replies of one party to its events
+- `src/rsvps.rs`: the replies of one party to its events, and the replies to one event
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
 - `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` is an exception: a person writes it by hand. If you generate the entities again, keep its `SecurityLevel` enum and its derives

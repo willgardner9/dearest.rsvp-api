@@ -7,7 +7,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::{guests, sites::SecurityLevel, tenants, wedding_events};
+use crate::entities::{guests, rsvps, sites::SecurityLevel, tenants, wedding_events};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -192,6 +192,25 @@ impl WeddingEvent {
             place: model.place,
             note: model.note,
             guest_ids,
+        }
+    }
+}
+
+/// The reply of one invited guest to one event.
+#[derive(Serialize, ToSchema)]
+pub struct EventReply {
+    pub guest_id: Uuid,
+    pub attending: bool,
+    /// The time of the last save of the reply.
+    pub updated_at: DateTime<FixedOffset>,
+}
+
+impl From<rsvps::Model> for EventReply {
+    fn from(model: rsvps::Model) -> Self {
+        Self {
+            guest_id: model.guest_id,
+            attending: model.attending,
+            updated_at: model.updated_at,
         }
     }
 }

@@ -245,14 +245,18 @@ pub struct EventReply {
     pub attending: bool,
     /// The time of the last save of the reply.
     pub updated_at: DateTime<FixedOffset>,
+    /// The answers, by the ID of the question. For a `choice` question, the value is the
+    /// ID of the option.
+    pub answers: HashMap<Uuid, String>,
 }
 
-impl From<rsvps::Model> for EventReply {
-    fn from(model: rsvps::Model) -> Self {
+impl EventReply {
+    pub fn new(model: rsvps::Model, answers: HashMap<Uuid, String>) -> Self {
         Self {
             guest_id: model.guest_id,
             attending: model.attending,
             updated_at: model.updated_at,
+            answers,
         }
     }
 }

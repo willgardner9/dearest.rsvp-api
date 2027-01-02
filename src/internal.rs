@@ -23,7 +23,7 @@ use crate::{
     error::{AppError, AppResult},
     identify::{self, GuestParty},
     json::ApiJson,
-    rsvps::{self, PartyRsvp, SaveRsvpBody},
+    rsvps::{self, PartyRsvp, SaveError, SaveRsvpBody},
 };
 use uuid::Uuid;
 
@@ -129,7 +129,7 @@ async fn save_party_rsvp(
     State(state): State<AppState>,
     Path((slug, party_id)): Path<(String, String)>,
     ApiJson(body): ApiJson<SaveRsvpBody>,
-) -> AppResult<Json<PartyRsvp>> {
+) -> Result<Json<PartyRsvp>, SaveError> {
     let tenant_id = published_tenant(&state, slug).await?;
     let party_id: Uuid = party_id.parse().map_err(|_| AppError::NotFound)?;
     Ok(Json(

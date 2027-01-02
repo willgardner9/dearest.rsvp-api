@@ -61,7 +61,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
 | `POST /tenants/{tenant_id}/events`, `PUT /tenants/{tenant_id}/events/{event_id}` | Verified member | Add or change an event. The body must have a `time_zone`, which is the IANA name of the time zone of the place, for example `Europe/London`. |
 | `PUT /tenants/{tenant_id}/events/{event_id}/questions` | Verified member | Replace the `questions` of an event, in the order of the body: 20 or fewer. Each has an `id` (`null` for a new one), a `kind` (`text` or `choice`), a `label` (1 to 200 characters), `required` and `options`. A `choice` has 2 to 20 options with different labels, and a `text` has none. Each option has an `id` and a `label` (1 to 100 characters). The `kind` cannot change. The API deletes a question that is not in the body, with its answers. It also deletes the answers of a removed option. The save goes live without a publish. Each route that gives an event also gives its `questions`. |
-| `GET /tenants/{tenant_id}/events/{event_id}/replies` | Verified member | The replies to an event, with `guest_id`, `attending` and `updated_at`, in the order of `guest_id`. A guest without a reply is not in the list. |
+| `GET /tenants/{tenant_id}/events/{event_id}/replies` | Verified member | The replies to an event, with `guest_id`, `attending`, `updated_at` and `answers`, in the order of `guest_id`. A guest without a reply is not in the list. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
@@ -80,8 +80,19 @@ The API also listens on a second port, 3001. The `sites` server reads a publishe
 | `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
 | `GET /internal/sites/{slug}/invites/{token}` | The party of a personal invite link: its `id`, and the `id`, `name` and `plus_ones` of each guest. A plus one has an `id` and a `name`, which is `null` until it is known. `404` for an unknown token and for a site that is not published. |
 | `POST /internal/sites/{slug}/party-lookup` | Send `name`. The parties that have a guest with that full name, in the same form. The match ignores capital letters, accents and extra spaces. An empty list for no match. |
-| `GET /internal/sites/{slug}/parties/{party_id}/rsvp` | The `names` of the party and its `events`, with the `people` that have an invite and their `attending` reply. `attending` is `null` without a reply. `404` for an unknown party and for a site that is not published. |
-| `PUT /internal/sites/{slug}/parties/{party_id}/rsvp` | Send `replies` (`event_id`, `guest_id`, `attending`) and `plus_one_names` (`guest_id`, `name`). A blank `name` removes the name. The API saves all of them or none of them, and gives the same body as the `GET`. `409` with `rsvp_changed` if an invite or a guest is not there now. |
+| `GET /internal/sites/{slug}/parties/{party_id}/rsvp` | The `names` of the party and its `events`, with the `questions` of each event and the `people` that have an invite. Each person has an `attending` reply and `answers`. `attending` is `null` without a reply. `answers` is an object from a question ID to a value. For a `choice` question, the value is the ID of the option. `404` for an unknown party and for a site that is not published. |
+| `PUT /internal/sites/{slug}/parties/{party_id}/rsvp` | Send `replies` (`event_id`, `guest_id`, `attending`, `answers`) and `plus_one_names` (`guest_id`, `name`). A blank `name` removes the name. The API saves all of them or none of them, and gives the same body as the `GET`. `409` with `rsvp_changed` if an invite, a guest or a question is not there now. `400` with `invalid_reply` for bad answers (see below). |
+
+Each item of `replies` must have `answers`, which can be empty. A save replaces the answers of each pair of an event and a guest in `replies`. A pair that is not in `replies` keeps its reply and its answers. With `attending: false`, the API ignores the `answers` of the body and deletes the old ones.
+
+The API removes the spaces at the ends of each answer, and a blank answer is no answer. A required question needs an answer. A `text` answer has 500 characters or fewer. A `choice` answer is the ID of an option of the question. If answers are bad, the API saves nothing and gives one problem for each of them. The `code` is `required`, `too_long` or `unknown_option`:
+
+```json
+{
+  "error": "invalid_reply",
+  "problems": [{ "event_id": "…", "guest_id": "…", "question_id": "…", "code": "required" }]
+}
+```
 
 This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its responses hold the site password, the gated pages and the names of guests.
 
@@ -266,7 +277,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/identify.rs`: how a guest proves which party they are: the invite link and the name search
 - `src/sites.rs`: the site routes of a tenant, the slug rules, the default document, the document checks, and the publish
 - `src/internal.rs`: the routes of the internal port
-- `src/rsvps.rs`: the replies of one party to its events, and the replies to one event
+- `src/rsvps.rs`: the replies and the answers of one party to its events, and the replies to one event
 - `src/questions.rs`: the questions of an event
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows

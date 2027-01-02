@@ -60,6 +60,7 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the `name`, the `tags`, the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. A plus one stays with its host, and the API deletes it with the host. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
 | `POST /tenants/{tenant_id}/events`, `PUT /tenants/{tenant_id}/events/{event_id}` | Verified member | Add or change an event. The body must have a `time_zone`, which is the IANA name of the time zone of the place, for example `Europe/London`. |
+| `PUT /tenants/{tenant_id}/events/{event_id}/questions` | Verified member | Replace the `questions` of an event, in the order of the body: 20 or fewer. Each has an `id` (`null` for a new one), a `kind` (`text` or `choice`), a `label` (1 to 200 characters), `required` and `options`. A `choice` has 2 to 20 options with different labels, and a `text` has none. Each option has an `id` and a `label` (1 to 100 characters). The `kind` cannot change. The API deletes a question that is not in the body, with its answers. It also deletes the answers of a removed option. The save goes live without a publish. Each route that gives an event also gives its `questions`. |
 | `GET /tenants/{tenant_id}/events/{event_id}/replies` | Verified member | The replies to an event, with `guest_id`, `attending` and `updated_at`, in the order of `guest_id`. A guest without a reply is not in the list. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
@@ -136,6 +137,7 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20270101_000003_create_event_tables` | `wedding_events`, `event_invites` |
 | `m20270102_000001_add_event_time_zone` | `wedding_events` (adds the `time_zone` column) |
 | `m20270102_000002_create_rsvps_table` | `rsvps` |
+| `m20270103_000001_create_question_tables` | `event_questions`, `rsvp_answers` |
 
 Install the SeaORM CLI one time:
 
@@ -159,17 +161,17 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table` at its first start. The previous API image does not have the files of these migrations. If you deploy it again, it stops at the start (`Migrator::up`) with an error such as `Migration file of version 'm20270102_000001_add_event_time_zone' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270103_000001_create_question_tables` at its first start. The previous API image does not have the file of this migration. If you deploy it again, it stops at the start (`Migrator::up`) with an error such as `Migration file of version 'm20270103_000001_create_question_tables' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` deletes all replies of the guests and the time zones of all events. The events, the invites, the parties, the guests and the sites stay.
+Warning: `down` deletes all questions of all events and all answers of the guests. The events, the invites, the replies, the parties, the guests and the sites stay.
 
-Warning: `migration down -n 2` removes the last two migrations that ran. If the two new migrations did not run, the last migrations are older ones, and their `down` deletes data. For `m20270101_000003_create_event_tables`, all events and invites are lost. For `m20270101_000002_add_party_names_and_plus_ones`, all party names, all tags, all guests without a name and all links from a plus one to its host are lost. Always do step 4 before step 5.
+Warning: `migration down -n 1` removes the last migration that ran. If the new migration did not run, the last migration is an older one, and its `down` deletes data. For `m20270102_000002_create_rsvps_table`, all replies of the guests are lost. For `m20270102_000001_add_event_time_zone`, the time zones of all events are lost. For `m20270101_000003_create_event_tables`, all events and invites are lost. For `m20270101_000002_add_party_names_and_plus_ones`, all party names, all tags, all guests without a name and all links from a plus one to its host are lost. Always do step 4 before step 5.
 
 To go back to the previous API image:
 
-1. Roll back the two web images (web and `sites`) before you change the API. In Dokploy, set the image tag of each application to the last commit SHA before the RSVP change, and deploy it. CI builds an image only for a commit that changes it, so the two SHAs can be different. Find them in the GitHub packages of the web repository. The old API has no `/rsvp` route and gives `404`. The new `sites` server reads the `404` as a party that is not there, and removes the party cookie. Then each name search ends at the name search again.
+1. Roll back the two web images (web and `sites`) before you change the API. In Dokploy, set the image tag of each application to the last commit SHA before the change for questions, and deploy it. CI builds an image only for a commit that changes it, so the two SHAs can be different. Find them in the GitHub packages of the web repository. The new web images need the questions in the responses of the API. The old API does not give them, so the new pages do not work correctly with it.
 2. Keep the new API image. The old image cannot run `down` or `status`, because it does not have the migration files.
 3. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migrations again after `down`.
 4. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
@@ -191,20 +193,20 @@ To go back to the previous API image:
    Migration 'm20270101_000003_create_event_tables'... Applied
    Migration 'm20270102_000001_add_event_time_zone'... Applied
    Migration 'm20270102_000002_create_rsvps_table'... Applied
+   Migration 'm20270103_000001_create_question_tables'... Applied
    ```
 
-5. Read the status of `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table`.
-   - If the two statuses are `Applied`, run the same command with `migration down -n 2` in place of `migration status`. The output must say `Rolling back migration 'm20270102_000002_create_rsvps_table'` and then `Rolling back migration 'm20270102_000001_add_event_time_zone'`. If it names a different migration, stop and ask for help.
-   - If only `m20270102_000001_add_event_time_zone` is `Applied`, use `migration down -n 1`. The output must name only that migration.
-   - If the two statuses are `Pending`, do not run `down`. The new column and the new table do not exist. Go to step 6.
+5. Read the status of `m20270103_000001_create_question_tables`.
+   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20270103_000001_create_question_tables'`. If it names a different migration, stop and ask for help.
+   - If the status is `Pending`, do not run `down`. The new tables do not exist. Go to step 6.
 6. Deploy the old API image: in Dokploy, set the image tag to the old commit SHA. Start the service.
 7. Revert the change on API `main`. If you do not, the next deploy applies the migrations again.
 8. After the revert deploys, set the image tag of the API in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
 9. Revert the change on web `main`. After the revert deploys, set the image tags of web and `sites` to `latest` again.
 
-`-n 2` removes only the last two migrations that ran. If a later release adds more migrations, count them and change the number.
+`-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the rows in `seaql_migrations`. The column and the table stay, so the next deploy of the new code fails when it tries to add them (`column "time_zone" of relation "wedding_events" already exists`).
+Do not only delete the rows in `seaql_migrations`. The tables stay, so the next deploy of the new code fails when it tries to make them (`relation "event_questions" already exists`).
 
 ## Tests
 
@@ -265,9 +267,10 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/sites.rs`: the site routes of a tenant, the slug rules, the default document, the document checks, and the publish
 - `src/internal.rs`: the routes of the internal port
 - `src/rsvps.rs`: the replies of one party to its events, and the replies to one event
+- `src/questions.rs`: the questions of an event
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
-- `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` is an exception: a person writes it by hand. If you generate the entities again, keep its `SecurityLevel` enum and its derives
+- `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` and `src/entities/event_questions.rs` are exceptions: a person writes them by hand. If you generate the entities again, keep their enums (`SecurityLevel`, `QuestionKind`), the `QuestionOptions` type and their derives
 - `migration/`: migration crate and its CLI binary
 - `tests/`: integration tests
 - `.githooks/`: Git hooks for format and lint checks

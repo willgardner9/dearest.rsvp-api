@@ -3,11 +3,16 @@
 use std::collections::HashMap;
 
 use chrono::{DateTime, FixedOffset, NaiveDate};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::{guests, rsvps, sites::SecurityLevel, tenants, wedding_events};
+use crate::entities::{
+    event_questions::{self, QuestionKind},
+    guests, rsvps,
+    sites::SecurityLevel,
+    tenants, wedding_events,
+};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -177,10 +182,16 @@ pub struct WeddingEvent {
     #[schema(required = true)]
     pub note: Option<String>,
     pub guest_ids: Vec<Uuid>,
+    /// The questions to each guest who comes, in order.
+    pub questions: Vec<EventQuestion>,
 }
 
 impl WeddingEvent {
-    pub fn new(model: wedding_events::Model, guest_ids: Vec<Uuid>) -> Self {
+    pub fn new(
+        model: wedding_events::Model,
+        guest_ids: Vec<Uuid>,
+        questions: Vec<EventQuestion>,
+    ) -> Self {
         Self {
             id: model.id,
             name: model.name,
@@ -192,6 +203,37 @@ impl WeddingEvent {
             place: model.place,
             note: model.note,
             guest_ids,
+            questions,
+        }
+    }
+}
+
+/// One question of an event.
+#[derive(Serialize, ToSchema)]
+pub struct EventQuestion {
+    pub id: Uuid,
+    pub kind: QuestionKind,
+    pub label: String,
+    pub required: bool,
+    /// The options of a `choice` question, in order. A `text` question has none.
+    pub options: Vec<QuestionOption>,
+}
+
+/// One option of a `choice` question. The database also stores this form.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize, ToSchema)]
+pub struct QuestionOption {
+    pub id: Uuid,
+    pub label: String,
+}
+
+impl From<event_questions::Model> for EventQuestion {
+    fn from(model: event_questions::Model) -> Self {
+        Self {
+            id: model.id,
+            kind: model.kind,
+            label: model.label,
+            required: model.required,
+            options: model.options.0,
         }
     }
 }

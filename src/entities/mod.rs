@@ -4,9 +4,11 @@ pub mod prelude;
 
 pub mod email_tokens;
 pub mod event_invites;
+pub mod event_questions;
 pub mod guests;
 pub mod invites;
 pub mod parties;
+pub mod rsvp_answers;
 pub mod rsvps;
 pub mod sessions;
 pub mod sites;

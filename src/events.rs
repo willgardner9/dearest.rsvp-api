@@ -27,6 +27,7 @@ use crate::{
     entities::{event_invites, guests, parties, tenants, wedding_events},
     error::{AppError, AppResult, ErrorBody},
     json::ApiJson,
+    questions,
 };
 
 const MAX_EVENTS: u64 = 50;
@@ -85,7 +86,7 @@ struct Details {
 }
 
 /// Check a text. Postgres cannot store the NUL character.
-fn check_text(text: &str, max: usize) -> AppResult<String> {
+pub(crate) fn check_text(text: &str, max: usize) -> AppResult<String> {
     let text = validate_text(text, max)?;
     if text.contains('\0') {
         return Err(AppError::InvalidInput);
@@ -136,7 +137,7 @@ impl EventBody {
 
 /// Find an event of the tenant and lock its row. The lock permits the foreign key check
 /// of a new invite, so a party save does not wait for it.
-async fn lock_event(
+pub(crate) async fn lock_event(
     db: &impl ConnectionTrait,
     tenant_id: Uuid,
     event_id: &str,
@@ -151,7 +152,7 @@ async fn lock_event(
 }
 
 /// The invited guests of one event, in the order of the IDs.
-async fn guest_ids(db: &impl ConnectionTrait, event_id: Uuid) -> AppResult<Vec<Uuid>> {
+pub(crate) async fn guest_ids(db: &impl ConnectionTrait, event_id: Uuid) -> AppResult<Vec<Uuid>> {
     Ok(event_invites::Entity::find()
         .filter(event_invites::Column::EventId.eq(event_id))
         .order_by_asc(event_invites::Column::GuestId)
@@ -196,12 +197,15 @@ async fn list_events(
         .order_by_asc(wedding_events::Column::Id)
         .all(&state.db)
         .await?;
+    let event_ids: Vec<Uuid> = events.iter().map(|event| event.id).collect();
+    let mut questions = questions::of_events(&state.db, &event_ids).await?;
     Ok(Json(
         events
             .into_iter()
             .map(|event| {
                 let ids = by_event.remove(&event.id).unwrap_or_default();
-                WeddingEvent::new(event, ids)
+                let questions = questions.remove(&event.id).unwrap_or_default();
+                WeddingEvent::new(event, ids, questions)
             })
             .collect(),
     ))
@@ -254,7 +258,7 @@ async fn create_event(
     txn.commit().await?;
     Ok((
         StatusCode::CREATED,
-        Json(WeddingEvent::new(row, Vec::new())),
+        Json(WeddingEvent::new(row, Vec::new(), Vec::new())),
     ))
 }
 
@@ -288,8 +292,9 @@ async fn update_event(
     event.updated_at = Set(Utc::now().fixed_offset());
     let event = event.update(&txn).await?;
     let ids = guest_ids(&txn, event.id).await?;
+    let questions = questions::of_event(&txn, event.id).await?;
     txn.commit().await?;
-    Ok(Json(WeddingEvent::new(event, ids)))
+    Ok(Json(WeddingEvent::new(event, ids, questions)))
 }
 
 #[utoipa::path(delete, path = "/{tenant_id}/events/{event_id}", operation_id = "deleteEvent", tag = "events",
@@ -398,8 +403,9 @@ async fn update_event_invites(
             .await?;
     }
     let ids = guest_ids(&txn, event.id).await?;
+    let questions = questions::of_event(&txn, event.id).await?;
     txn.commit().await?;
-    Ok(Json(WeddingEvent::new(event, ids)))
+    Ok(Json(WeddingEvent::new(event, ids, questions)))
 }
 
 /// Give a new plus one each invite of its host. The lock skips an event that a member

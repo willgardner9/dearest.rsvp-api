@@ -59,6 +59,8 @@ All bodies are JSON. An error has the body `{"error": "<code>"}`. A session cook
 | `POST /tenants/{tenant_id}/parties` | Verified member | Add 1 to 500 parties. Each party has 1 to 50 guests, and this count includes each plus one. A party can have a `name` and `tags`, and a guest can have `tags` and `plus_ones`. The API saves all of them or none of them. |
 | `PUT /tenants/{tenant_id}/parties/{party_id}` | Verified member | Replace the `name`, the `tags`, the address and the guests of a party. A guest with an `id` keeps that `id`. A guest with the `id` `null` is new. A plus one stays with its host, and the API deletes it with the host. |
 | `DELETE /tenants/{tenant_id}/parties/{party_id}` | Verified member | Delete a party and its guests. |
+| `POST /tenants/{tenant_id}/events`, `PUT /tenants/{tenant_id}/events/{event_id}` | Verified member | Add or change an event. The body must have a `time_zone`, which is the IANA name of the time zone of the place, for example `Europe/London`. |
+| `GET /tenants/{tenant_id}/events/{event_id}/replies` | Verified member | The replies to an event, with `guest_id`, `attending` and `updated_at`, in the order of `guest_id`. A guest without a reply is not in the list. |
 | `GET /tenants/{tenant_id}/site` | Verified member | The site of the tenant, with its draft. `site` is `null` before the first save. |
 | `PUT /tenants/{tenant_id}/site/settings` | Verified member | Set the `slug`, the `security_level` (`open` or `password`) and the `password`. Each field is optional, and the API does not change a field that is not in the body. The first save must have the `slug`. It makes the site and publishes it. The level `password` needs a password of 1 to 100 characters. |
 | `PUT /tenants/{tenant_id}/site/draft` | Verified member | Save the draft. Send the `updated_at` of the draft that you changed. `409` if a different save occurred. `413` if the document is larger than 512 KB. |
@@ -70,13 +72,15 @@ The API runs behind a proxy. It reads the client IP for the rate limits from the
 
 ## Internal port
 
-The API also listens on a second port, 3001. The `sites` server reads a published site on this port, over the private network.
+The API also listens on a second port, 3001. The `sites` server reads a published site and saves the replies of a party on this port, over the private network.
 
 | Method and path | Purpose |
 | --- | --- |
 | `GET /internal/sites/{slug}` | The published document, the publish date, the security level, the password, the tenant name, and the wedding date. `404` for an unknown slug and for a site that is not published. |
 | `GET /internal/sites/{slug}/invites/{token}` | The party of a personal invite link: its `id`, and the `id`, `name` and `plus_ones` of each guest. A plus one has an `id` and a `name`, which is `null` until it is known. `404` for an unknown token and for a site that is not published. |
 | `POST /internal/sites/{slug}/party-lookup` | Send `name`. The parties that have a guest with that full name, in the same form. The match ignores capital letters, accents and extra spaces. An empty list for no match. |
+| `GET /internal/sites/{slug}/parties/{party_id}/rsvp` | The `names` of the party and its `events`, with the `people` that have an invite and their `attending` reply. `attending` is `null` without a reply. `404` for an unknown party and for a site that is not published. |
+| `PUT /internal/sites/{slug}/parties/{party_id}/rsvp` | Send `replies` (`event_id`, `guest_id`, `attending`) and `plus_one_names` (`guest_id`, `name`). A blank `name` removes the name. The API saves all of them or none of them, and gives the same body as the `GET`. `409` with `rsvp_changed` if an invite or a guest is not there now. |
 
 This port has no session check, and its routes are not in the OpenAPI spec. In production, do not give the internal port a domain or a published port. Its responses hold the site password, the gated pages and the names of guests.
 
@@ -129,6 +133,9 @@ The migration list is in `migration/src/lib.rs`. It has these migrations:
 | `m20261229_000002_create_guest_tables` | `parties`, `guests` |
 | `m20270101_000001_add_guest_invite_links` | `parties` (adds the `invite_token` column), `sites` (removes the level `pin`) |
 | `m20270101_000002_add_party_names_and_plus_ones` | `parties` (adds `name` and `tags`), `guests` (adds `tags` and `plus_one_of_guest_id`) |
+| `m20270101_000003_create_event_tables` | `wedding_events`, `event_invites` |
+| `m20270102_000001_add_event_time_zone` | `wedding_events` (adds the `time_zone` column) |
+| `m20270102_000002_create_rsvps_table` | `rsvps` |
 
 Install the SeaORM CLI one time:
 
@@ -152,19 +159,20 @@ sea-orm-cli migrate up
 
 ### Roll back the API
 
-The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270101_000002_add_party_names_and_plus_ones` at its first start. The previous API image does not have the file of that migration. If you deploy it again, it stops at the start (`Migrator::up`) with the error `Migration file of version 'm20270101_000002_add_party_names_and_plus_ones' is missing`. The whole API is then down.
+The database stores the name of each migration that ran. After the API deploys, the new API runs `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table` at its first start. The previous API image does not have the files of these migrations. If you deploy it again, it stops at the start (`Migrator::up`) with an error such as `Migration file of version 'm20270102_000001_add_event_time_zone' is missing`. The whole API is then down.
 
 Prefer to roll forward: correct the fault, and deploy a new image.
 
-Warning: `down` deletes all party names, all tags, all guests without a name and all links from a plus one to its host. A named plus one stays as a usual guest. The other parties, guests and sites stay.
+Warning: `down` deletes all replies of the guests and the time zones of all events. The events, the invites, the parties, the guests and the sites stay.
 
-Warning: `migration down -n 1` removes the last migration that ran. If `m20270101_000002_add_party_names_and_plus_ones` did not run, the last migration is an older one, and its `down` deletes data. For `m20270101_000001_add_guest_invite_links`, all invite links that you sent stop working. Always do step 3 before step 4.
+Warning: `migration down -n 2` removes the last two migrations that ran. If the two new migrations did not run, the last migrations are older ones, and their `down` deletes data. For `m20270101_000003_create_event_tables`, all events and invites are lost. For `m20270101_000002_add_party_names_and_plus_ones`, all party names, all tags, all guests without a name and all links from a plus one to its host are lost. Always do step 4 before step 5.
 
 To go back to the previous API image:
 
-1. Keep the new image. The old image cannot run `down` or `status`, because it does not have the migration file.
-2. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migration again after `down`.
-3. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
+1. Roll back the two web images (web and `sites`) before you change the API. In Dokploy, set the image tag of each application to the last commit SHA before the RSVP change, and deploy it. CI builds an image only for a commit that changes it, so the two SHAs can be different. Find them in the GitHub packages of the web repository. The old API has no `/rsvp` route and gives `404`. The new `sites` server reads the `404` as a party that is not there, and removes the party cookie. Then each name search ends at the name search again.
+2. Keep the new API image. The old image cannot run `down` or `status`, because it does not have the migration files.
+3. In Dokploy, stop the new API service. If the service stays active, an automatic restart runs the migrations again after `down`.
+4. Check the migrations in a temporary container of the new image. The container must reach the database. In a default Dokploy setup, the network is `dokploy-network`. Check the name on the server. Get `DATABASE_URL` from the environment of the API application.
 
    ```bash
    docker run --rm --network <database network> -e DATABASE_URL='<connection string>' \
@@ -180,18 +188,23 @@ To go back to the previous API image:
    Migration 'm20261229_000002_create_guest_tables'... Applied
    Migration 'm20270101_000001_add_guest_invite_links'... Applied
    Migration 'm20270101_000002_add_party_names_and_plus_ones'... Applied
+   Migration 'm20270101_000003_create_event_tables'... Applied
+   Migration 'm20270102_000001_add_event_time_zone'... Applied
+   Migration 'm20270102_000002_create_rsvps_table'... Applied
    ```
 
-4. Read the status of `m20270101_000002_add_party_names_and_plus_ones`.
-   - If the status is `Applied`, run the same command with `migration down -n 1` in place of `migration status`. The output must say `Rolling back migration 'm20270101_000002_add_party_names_and_plus_ones'`. If it names a different migration, stop and ask for help.
-   - If the status is `Pending`, do not run `down`. The new columns do not exist. Go to step 5.
-5. Deploy the old image: in Dokploy, set the image tag to the old commit SHA. Start the service.
-6. Revert the change on API `main`. If you do not, the next deploy applies the migration again.
-7. After the revert deploys, set the image tag in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+5. Read the status of `m20270102_000001_add_event_time_zone` and `m20270102_000002_create_rsvps_table`.
+   - If the two statuses are `Applied`, run the same command with `migration down -n 2` in place of `migration status`. The output must say `Rolling back migration 'm20270102_000002_create_rsvps_table'` and then `Rolling back migration 'm20270102_000001_add_event_time_zone'`. If it names a different migration, stop and ask for help.
+   - If only `m20270102_000001_add_event_time_zone` is `Applied`, use `migration down -n 1`. The output must name only that migration.
+   - If the two statuses are `Pending`, do not run `down`. The new column and the new table do not exist. Go to step 6.
+6. Deploy the old API image: in Dokploy, set the image tag to the old commit SHA. Start the service.
+7. Revert the change on API `main`. If you do not, the next deploy applies the migrations again.
+8. After the revert deploys, set the image tag of the API in Dokploy to `latest` again. Do not leave the old commit SHA as the tag.
+9. Revert the change on web `main`. After the revert deploys, set the image tags of web and `sites` to `latest` again.
 
-`-n 1` removes only the last migration that ran. If a later release adds more migrations, count them and change the number.
+`-n 2` removes only the last two migrations that ran. If a later release adds more migrations, count them and change the number.
 
-Do not only delete the row in `seaql_migrations`. The columns stay, so the next deploy of the new code fails when it tries to add them (`column "name" of relation "parties" already exists`).
+Do not only delete the rows in `seaql_migrations`. The column and the table stay, so the next deploy of the new code fails when it tries to add them (`column "time_zone" of relation "wedding_events" already exists`).
 
 ## Tests
 
@@ -251,6 +264,7 @@ These are the same checks that CI runs on a pull request. To skip a hook one tim
 - `src/identify.rs`: how a guest proves which party they are: the invite link and the name search
 - `src/sites.rs`: the site routes of a tenant, the slug rules, the default document, the document checks, and the publish
 - `src/internal.rs`: the routes of the internal port
+- `src/rsvps.rs`: the replies of one party to its events, and the replies to one event
 - `src/rate_limit.rs`: client IP extractor and rate limits
 - `src/cleanup.rs`: the hourly task that deletes old rows
 - `src/entities/`: SeaORM entities, generated from the database. `src/entities/sites.rs` is an exception: a person writes it by hand. If you generate the entities again, keep its `SecurityLevel` enum and its derives

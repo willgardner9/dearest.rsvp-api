@@ -1,7 +1,7 @@
 //! The routes of the internal port. The `sites` server calls them over the private network.
 //!
-//! A response holds the site password and the gated pages. Do not add these routes to
-//! the public router. Do not write a response body to a log.
+//! A response holds the site password, the gated pages or the names of guests. Do not add
+//! these routes to the public router. Do not write a body to a log.
 
 use axum::{
     Json, Router,
@@ -23,6 +23,7 @@ use crate::{
     error::{AppError, AppResult},
     identify::{self, GuestParty},
     json::ApiJson,
+    rsvps::{self, PartyRsvp, SaveRsvpBody},
 };
 use uuid::Uuid;
 
@@ -32,6 +33,10 @@ pub fn app(state: AppState) -> Router {
         .route("/internal/sites/{slug}", get(published_site))
         .route("/internal/sites/{slug}/invites/{token}", get(party_by_link))
         .route("/internal/sites/{slug}/party-lookup", post(party_by_name))
+        .route(
+            "/internal/sites/{slug}/parties/{party_id}/rsvp",
+            get(party_rsvp).put(save_party_rsvp),
+        )
         .with_state(state)
         .layer(TraceLayer::new_for_http().make_span_with(crate::request_span))
 }
@@ -109,4 +114,25 @@ async fn party_by_name(
     let tenant_id = published_tenant(&state, slug).await?;
     let found = identify::by_name(&state.db, tenant_id, &body.name).await?;
     Ok(Json(found))
+}
+
+async fn party_rsvp(
+    State(state): State<AppState>,
+    Path((slug, party_id)): Path<(String, String)>,
+) -> AppResult<Json<PartyRsvp>> {
+    let tenant_id = published_tenant(&state, slug).await?;
+    let party_id: Uuid = party_id.parse().map_err(|_| AppError::NotFound)?;
+    Ok(Json(rsvps::load(&state.db, tenant_id, party_id).await?))
+}
+
+async fn save_party_rsvp(
+    State(state): State<AppState>,
+    Path((slug, party_id)): Path<(String, String)>,
+    ApiJson(body): ApiJson<SaveRsvpBody>,
+) -> AppResult<Json<PartyRsvp>> {
+    let tenant_id = published_tenant(&state, slug).await?;
+    let party_id: Uuid = party_id.parse().map_err(|_| AppError::NotFound)?;
+    Ok(Json(
+        rsvps::save(&state.db, tenant_id, party_id, body).await?,
+    ))
 }

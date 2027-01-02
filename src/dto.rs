@@ -7,7 +7,7 @@ use serde::Serialize;
 use utoipa::ToSchema;
 use uuid::Uuid;
 
-use crate::entities::{guests, sites::SecurityLevel, tenants, wedding_events};
+use crate::entities::{guests, rsvps, sites::SecurityLevel, tenants, wedding_events};
 
 /// The current user and the tenants of the user.
 #[derive(Serialize, ToSchema)]
@@ -170,6 +170,8 @@ pub struct WeddingEvent {
     /// `HH:MM`, the local time of the place.
     #[schema(required = true)]
     pub start_time: Option<String>,
+    /// The IANA name of the time zone of the place, such as `Europe/London`.
+    pub time_zone: String,
     #[schema(required = true)]
     pub place: Option<String>,
     #[schema(required = true)]
@@ -186,9 +188,29 @@ impl WeddingEvent {
             start_time: model
                 .start_time
                 .map(|time| time.format("%H:%M").to_string()),
+            time_zone: model.time_zone,
             place: model.place,
             note: model.note,
             guest_ids,
+        }
+    }
+}
+
+/// The reply of one invited guest to one event.
+#[derive(Serialize, ToSchema)]
+pub struct EventReply {
+    pub guest_id: Uuid,
+    pub attending: bool,
+    /// The time of the last save of the reply.
+    pub updated_at: DateTime<FixedOffset>,
+}
+
+impl From<rsvps::Model> for EventReply {
+    fn from(model: rsvps::Model) -> Self {
+        Self {
+            guest_id: model.guest_id,
+            attending: model.attending,
+            updated_at: model.updated_at,
         }
     }
 }

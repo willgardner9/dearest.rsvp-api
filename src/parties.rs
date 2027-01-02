@@ -152,7 +152,7 @@ struct Contact {
 }
 
 /// Give `None` for no text and for blank text. Else check the text with `check`.
-fn optional(
+pub(crate) fn optional(
     value: Option<String>,
     check: impl FnOnce(&str) -> AppResult<String>,
 ) -> AppResult<Option<String>> {
@@ -171,7 +171,7 @@ fn without_nul(text: String) -> AppResult<String> {
     }
 }
 
-fn check_name(name: &str) -> AppResult<String> {
+pub(crate) fn check_name(name: &str) -> AppResult<String> {
     without_nul(validate_name(name)?)
 }
 

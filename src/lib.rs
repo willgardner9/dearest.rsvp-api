@@ -13,6 +13,7 @@ pub mod json;
 pub mod openapi;
 pub mod parties;
 pub mod rate_limit;
+pub mod rsvps;
 pub mod sites;
 pub mod tenants;
 

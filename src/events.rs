@@ -1,5 +1,5 @@
-//! The events of a wedding. A member calls these routes. The internal port does not
-//! give events to a guest.
+//! The events of a wedding. A member calls these routes. The internal port gives a guest
+//! only the events of one party. See `rsvps`.
 
 use std::collections::{HashMap, HashSet};
 
@@ -9,6 +9,7 @@ use axum::{
     http::StatusCode,
 };
 use chrono::{Datelike, NaiveDate, NaiveTime, Utc};
+use chrono_tz::Tz;
 use sea_orm::{
     ActiveModelTrait, ColumnTrait, ConnectionTrait, EntityTrait, IntoActiveModel, PaginatorTrait,
     QueryFilter, QueryOrder, QuerySelect, Set, Statement, TransactionTrait,
@@ -55,6 +56,8 @@ struct EventBody {
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     start_time: Option<String>,
+    /// The IANA name of the time zone of the place, such as `Europe/London`.
+    time_zone: String,
     #[serde(deserialize_with = "Option::deserialize")]
     #[schema(required = true)]
     place: Option<String>,
@@ -76,6 +79,7 @@ struct Details {
     name: String,
     date: Option<NaiveDate>,
     start_time: Option<NaiveTime>,
+    time_zone: String,
     place: Option<String>,
     note: Option<String>,
 }
@@ -105,6 +109,12 @@ fn check_time(text: &str) -> AppResult<NaiveTime> {
     NaiveTime::parse_from_str(text, "%H:%M").map_err(|_| AppError::InvalidInput)
 }
 
+/// Check the IANA name of a time zone. Keep the text of the client.
+fn check_time_zone(text: &str) -> AppResult<String> {
+    text.parse::<Tz>().map_err(|_| AppError::InvalidInput)?;
+    Ok(text.to_owned())
+}
+
 impl EventBody {
     fn check(self) -> AppResult<Details> {
         if self
@@ -117,6 +127,7 @@ impl EventBody {
             name: check_text(&self.name, MAX_NAME_LEN)?,
             date: self.date,
             start_time: self.start_time.as_deref().map(check_time).transpose()?,
+            time_zone: check_time_zone(&self.time_zone)?,
             place: optional_text(self.place, MAX_PLACE_LEN)?,
             note: optional_text(self.note, MAX_NOTE_LEN)?,
         })
@@ -233,6 +244,7 @@ async fn create_event(
         name: details.name,
         date: details.date,
         start_time: details.start_time,
+        time_zone: details.time_zone,
         place: details.place,
         note: details.note,
         created_at: now,
@@ -270,6 +282,7 @@ async fn update_event(
     event.name = Set(details.name);
     event.date = Set(details.date);
     event.start_time = Set(details.start_time);
+    event.time_zone = Set(details.time_zone);
     event.place = Set(details.place);
     event.note = Set(details.note);
     event.updated_at = Set(Utc::now().fixed_offset());
